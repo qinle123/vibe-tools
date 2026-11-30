@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import re
+import threading
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -21,6 +22,8 @@ class FanqieAPI:
     def __init__(self, timeout: int = 10, retries: int = 3):
         self.timeout = timeout
         self.retries = retries
+        self._toc_cache: Dict[str, List[Chapter]] = {}
+        self._toc_cache_lock = threading.Lock()
 
     def _fetch(self, url: str, headers: Optional[Dict[str, str]] = None) -> str:
         req_headers = dict(DEFAULT_HEADERS)
@@ -269,4 +272,95 @@ class FanqieAPI:
             return []
         except Exception as e:
             raise RuntimeError(f"获取云端阅读进度失败: {e}")
+
+    def _post_json(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
+    ) -> str:
+        req_headers = dict(DEFAULT_HEADERS)
+        req_headers["Content-Type"] = "application/json"
+        if headers:
+            req_headers.update(headers)
+
+        body = json.dumps(payload).encode("utf-8")
+        last_err: Optional[Exception] = None
+        for attempt in range(self.retries):
+            try:
+                req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return resp.read().decode("utf-8", errors="ignore")
+            except Exception as e:
+                last_err = e
+                time.sleep(0.5 * (attempt + 1))
+
+        raise RuntimeError(f"POST请求失败 ({url}): {last_err}")
+
+    def resolve_official_chapter(
+        self,
+        book_id: str,
+        chapter_index: int,
+        chapter_title: str = "",
+        current_item_id: str = "",
+    ) -> Optional[Tuple[str, int]]:
+        """Map local/external chapter to Fanqie official (item_id, chapter_index)."""
+        if current_item_id and current_item_id.isdigit():
+            return current_item_id, max(0, int(chapter_index))
+
+        with self._toc_cache_lock:
+            chapters = self._toc_cache.get(book_id)
+        if chapters is None:
+            try:
+                _, chapters = self.get_book_detail(book_id)
+            except Exception:
+                return None
+            with self._toc_cache_lock:
+                self._toc_cache[book_id] = chapters
+
+        if not chapters:
+            return None
+
+        if chapter_title:
+            norm = lambda s: re.sub(r"[\s·•:：\-_《》()（）\[\]【】]", "", s or "").lower()
+            target = norm(chapter_title)
+            if target:
+                for ch in chapters:
+                    if norm(ch.title) == target:
+                        return ch.item_id, ch.index
+                for ch in chapters:
+                    n_ch = norm(ch.title)
+                    if n_ch and (target in n_ch or n_ch in target):
+                        return ch.item_id, ch.index
+
+        safe_idx = max(0, min(int(chapter_index), len(chapters) - 1))
+        ch = chapters[safe_idx]
+        return ch.item_id, ch.index
+
+    def update_cloud_progress(
+        self,
+        cookie_header: str,
+        book_id: str,
+        item_id: str,
+        chapter_index: int = 0,
+        read_timestamp: Optional[float] = None,
+        genre_type: int = 0,
+    ) -> bool:
+        """Upload reading progress for a cloud shelf book to Fanqie."""
+        if not cookie_header or not book_id or not item_id:
+            return False
+        ts = int(read_timestamp if read_timestamp and read_timestamp > 0 else time.time())
+        url = "https://fanqienovel.com/api/reader/book/update_progress"
+        headers = {"Cookie": cookie_header, "Referer": "https://fanqienovel.com/"}
+        payload = {
+            "book_id": str(book_id),
+            "item_id": str(item_id),
+            "read_progress": max(0, int(chapter_index)),
+            "index": 0,
+            "read_timestamp": str(ts),
+            "genre_type": str(genre_type or 0),
+        }
+        resp_str = self._post_json(url, payload, headers=headers)
+        data = json.loads(resp_str)
+        return int(data.get("code", -1)) == 0
 

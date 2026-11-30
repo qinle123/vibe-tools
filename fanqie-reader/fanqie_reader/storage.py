@@ -43,7 +43,10 @@ class StorageManager:
                 data = json.load(f)
                 items = [ShelfItem.from_dict(item) for item in data]
                 items.sort(
-                    key=lambda x: (x.last_read_time or 0.0, x.added_at or x.book.updated_at),
+                    key=lambda x: (
+                        max(x.last_read_time or 0.0, x.added_at or 0.0),
+                        x.added_at or x.book.updated_at,
+                    ),
                     reverse=True,
                 )
                 return items
@@ -168,6 +171,53 @@ class StorageManager:
                 changed = True
         if changed:
             self.save_shelf(items)
+
+    def merge_books(self, source_book_id: str, target_book_id: str) -> Optional[ShelfItem]:
+        """Merge a local book's cache, source binding, and newer progress into target_book_id."""
+        if not source_book_id or not target_book_id or source_book_id == target_book_id:
+            return None
+
+        items = self.load_shelf()
+        src_item = next((it for it in items if it.book.book_id == source_book_id), None)
+        dst_item = next((it for it in items if it.book.book_id == target_book_id), None)
+        if not src_item or not dst_item:
+            return None
+
+        src_count = self.get_downloaded_chapter_count(source_book_id)
+        dst_count = self.get_downloaded_chapter_count(target_book_id)
+        if src_count > 0 and (dst_count == 0 or src_count >= dst_count):
+            self.clear_book_cache(target_book_id)
+            src_cache = self.cache_dir / source_book_id
+            dst_cache = self.cache_dir / target_book_id
+            if src_cache.exists():
+                shutil.move(str(src_cache), str(dst_cache))
+            src_meta = self.chapters_dir / f"{source_book_id}.json"
+            dst_meta = self.chapters_dir / f"{target_book_id}.json"
+            if src_meta.exists():
+                shutil.move(str(src_meta), str(dst_meta))
+            self._chapters_nonempty_cache.pop(target_book_id, None)
+            if src_item.book.source_name:
+                dst_item.book.source_name = src_item.book.source_name
+            if src_item.book.source_url:
+                dst_item.book.source_url = src_item.book.source_url
+            if src_item.book.chapter_total > dst_item.book.chapter_total:
+                dst_item.book.chapter_total = src_item.book.chapter_total
+        else:
+            self.clear_book_cache(source_book_id)
+
+        if src_item.last_read_time > dst_item.last_read_time:
+            dst_item.last_chapter_index = src_item.last_chapter_index
+            dst_item.last_chapter_id = src_item.last_chapter_id
+            dst_item.last_chapter_title = src_item.last_chapter_title
+            dst_item.line_offset = src_item.line_offset
+            dst_item.last_read_time = src_item.last_read_time
+
+        dst_item.added_at = max(dst_item.added_at, src_item.added_at)
+        dst_item.in_cloud_shelf = dst_item.is_cloud_book() or src_item.is_cloud_book()
+
+        new_items = [it for it in items if it.book.book_id != source_book_id]
+        self.save_shelf(new_items)
+        return dst_item
 
     def remove_from_shelf(self, book_id: str) -> bool:
         """从书架移除"""

@@ -7,13 +7,13 @@ from ..models import Book, Chapter
 from ..storage import StorageManager
 from ..sources import SourceManager
 from ..text_engine import (
-    TextLayoutEngine, str_visual_width, truncate_to_width, sanitize_terminal_text,
+    TextLayoutEngine, str_visual_width, truncate_to_width, pad_to_width, sanitize_terminal_text,
 )
 from .terminal import (
     TerminalApp,
     RESET, BOLD, DIM, INVERSE,
     FG_GREEN, FG_CYAN, FG_YELLOW, FG_WHITE, FG_GRAY, FG_MAGENTA, FG_RED,
-    BG_BLACK, BG_DARK_GRAY, BG_BLUE, BG_CYAN, BG_YELLOW,
+    BG_BLACK, BG_DARK_GRAY, BG_BLUE, BG_CYAN, BG_YELLOW, BG_SOFT,
     KEY_UP, KEY_DOWN, KEY_PGUP, KEY_PGDN, KEY_HOME, KEY_END,
     KEY_ENTER, KEY_ESC, KEY_BACKSPACE, FG_BLACK
 )
@@ -65,6 +65,7 @@ class ReaderView:
         self.toast_time: float = 0.0
         self.highlight_line: Optional[int] = None
         self.highlight_until: float = 0.0
+        self.zen_mode: bool = False
         self._progress_dirty: bool = False
         self._last_save_time: float = 0.0
 
@@ -77,7 +78,8 @@ class ReaderView:
 
     def _update_layout(self, cols: int, *, force: bool = False, preserve_position: bool = True) -> None:
         """窗口/列宽改变时重排一次，以正文字符位置保留阅读锚点。"""
-        width = min(self.WIDTH_PRESETS[self.width_idx], max(2, cols - 2))
+        margin = 4 if cols >= 48 else 2
+        width = min(self.WIDTH_PRESETS[self.width_idx], max(2, cols - margin))
         if not force and width == self.layout_engine.content_width:
             return
         anchor = sum(len(line.strip()) for line in self.formatted_lines[:self.line_offset])
@@ -244,15 +246,18 @@ class ReaderView:
         cols, rows = max(1, cols), max(1, rows)
         # 留出右边界，避免终端最后一列的自动换行状态。
         safe_width = cols - 1
-        content_rows = max(0, rows - 2)
+        now_wall = time.time()
+        active_toast = self.toast_message if (self.toast_message and now_wall < self.toast_time) else ""
+        show_bars = not self.zen_mode
+        show_bottom = show_bars or bool(active_toast)
+        reserved_rows = (1 if show_bars else 0) + (1 if (rows > 1 and show_bottom) else 0)
+        content_rows = max(0, rows - reserved_rows)
         if not self.loading:
             self._update_layout(cols)
             self.line_offset = min(self.line_offset, max(0, len(self.formatted_lines) - max(1, content_rows)))
         if self.highlight_line is not None and time.monotonic() >= self.highlight_until:
             self.highlight_line = None
 
-        now_wall = time.time()
-        active_toast = self.toast_message if (self.toast_message and now_wall < self.toast_time) else ""
         in_shelf = self.storage.is_in_shelf(self.book.book_id)
         clock_str = time.strftime('%H:%M')
         winch_epoch = getattr(self.term, "winch_epoch", 0)
@@ -267,6 +272,8 @@ class ReaderView:
             self.line_offset,
             self.chapter_index,
             self.width_idx,
+            self.zen_mode,
+            self.layout_engine.indent_paragraphs,
             in_shelf,
             active_toast,
             self.highlight_line,
@@ -281,13 +288,16 @@ class ReaderView:
         if self._last_frame is not None and self._last_render_state == render_state:
             return
 
-        cur_title = self.current_title or (self.chapters[self.chapter_index].title if self.chapters else "")
-        vol_info = f"[{self.chapters[self.chapter_index].volume_name}] " if self.chapters and self.chapters[self.chapter_index].volume_name else ""
-        top_bar = self._compose_bar(
-            f" {self.book.title} ❯ {vol_info}{cur_title}",
-            f"宽:{self.layout_engine.content_width}列 ", safe_width,
-        )
-        frame = [(top_bar, INVERSE + BOLD)]
+        frame = []
+        if show_bars:
+            cur_title = self.current_title or (self.chapters[self.chapter_index].title if self.chapters else "")
+            vol_info = f"[{self.chapters[self.chapter_index].volume_name}] " if self.chapters and self.chapters[self.chapter_index].volume_name else ""
+            top_bar = self._compose_bar(
+                f" {self.book.title} ❯ {vol_info}{cur_title}",
+                f" {clock_str} ", safe_width,
+            )
+            frame.append((top_bar, BG_SOFT + FG_WHITE))
+
         for index in range(content_rows):
             line_index = self.line_offset + index
             text, style = "", ""
@@ -302,24 +312,23 @@ class ReaderView:
                     style = BG_YELLOW + FG_BLACK
             frame.append((truncate_to_width(sanitize_terminal_text(text), safe_width), style))
 
-        if rows > 1:
+        if rows > 1 and show_bottom:
             if active_toast:
-                bottom_bar = truncate_to_width(sanitize_terminal_text(f" ✔ {active_toast}"), safe_width)
-                bottom_style = INVERSE + FG_GREEN
+                bottom_bar = pad_to_width(truncate_to_width(sanitize_terminal_text(f" ✔ {active_toast}"), safe_width), safe_width)
+                bottom_style = BG_SOFT + FG_GREEN
             else:
                 total_lines = len(self.formatted_lines)
                 end = min(total_lines, self.line_offset + content_rows)
                 percent = int(end / max(1, total_lines) * 100)
                 chapter = f"{self.chapter_index + 1}/{len(self.chapters)}"
-                shelf = "★已在书架" if in_shelf else "☆未加书架"
-                left = f" 章节:{chapter} 行:{end}/{total_lines} {percent}% | {shelf}"
-                right = f"[t]目录 [w]排版 [a]书架 [?]帮助 [Esc]返回 {clock_str} "
+                left = f" 章节:{chapter} 行:{end}/{total_lines} {percent}%"
+                right = "[t]目录 [w]宽 [i]缩进 [z]沉浸 [?]帮助 [Esc]返回 "
                 if str_visual_width(left + right) + 1 > safe_width:
-                    right = "[?]帮助 [Esc]返回 "
+                    right = "[t]目录 [z]沉浸 [?]帮助 "
                 if safe_width < 48:
                     left, right = f" {chapter} {percent}%", "[?]帮助 "
                 bottom_bar = self._compose_bar(left, right, safe_width)
-                bottom_style = INVERSE
+                bottom_style = BG_SOFT + FG_GRAY
             frame.append((bottom_bar, bottom_style))
 
         previous = self._last_frame if self._last_frame_size == (cols, rows) else None
@@ -346,6 +355,8 @@ class ReaderView:
             "h / l：上一章 / 下一章",
             "t：查看并搜索目录",
             "w：切换列宽 (65/80/100)，按窗口自动适配",
+            "i：切换段落首行全角缩进",
+            "z：切换沉浸模式（隐藏顶栏和底栏）",
             "a：加入 / 移出本地书架",
             "c：切换下载书源（换源重下）",
             "r：重新拉取本章正文",
@@ -405,7 +416,8 @@ class ReaderView:
                     continue
 
                 cols, rows = self.term.get_size()
-                content_rows = max(1, rows - 2)
+                reserved_rows = 0 if self.zen_mode else (2 if rows > 1 else 1)
+                content_rows = max(1, rows - reserved_rows)
                 max_offset = max(0, len(self.formatted_lines) - content_rows)
 
                 # 退出阅读
@@ -482,6 +494,21 @@ class ReaderView:
                     self.show_toast(f"排版列宽: {self.WIDTH_PRESETS[self.width_idx]}，当前窗口使用 {self.layout_engine.content_width} 列")
                     self.line_offset = min(self.line_offset, max(0, len(self.formatted_lines) - content_rows))
                     self.save_current_progress()
+
+                # 切换段首缩进
+                elif key == 'i':
+                    self.layout_engine.indent_paragraphs = not self.layout_engine.indent_paragraphs
+                    self._update_layout(cols, force=True)
+                    state_label = "开启" if self.layout_engine.indent_paragraphs else "关闭"
+                    self.show_toast(f"段首缩进已{state_label}")
+                    self.line_offset = min(self.line_offset, max(0, len(self.formatted_lines) - content_rows))
+                    self.save_current_progress()
+
+                # 切换沉浸模式
+                elif key == 'z':
+                    self.zen_mode = not self.zen_mode
+                    self._last_frame = None
+                    self.show_toast("已进入沉浸阅读（按 [z] 恢复状态栏）" if self.zen_mode else "已恢复状态栏")
 
                 # 加入/移出书架
                 elif key == 'a':

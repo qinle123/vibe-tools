@@ -76,5 +76,40 @@ class TestTextEngine(unittest.TestCase):
         self.assertTrue(any("第一段话测试。" in l for l in lines))
         self.assertTrue(any("本章完" in l for l in lines))
 
+    def test_title_underline_is_centered_and_matches_title_width(self):
+        engine = TextLayoutEngine(content_width=40)
+        lines = engine.layout_chapter("第5章 舒服了", "正文内容")
+        title_line = next(l for l in lines if "第5章 舒服了" in l)
+        sep_line = next(l for l in lines if "─" in l and "本章完" not in l)
+        self.assertGreaterEqual(str_visual_width(sep_line.strip()), str_visual_width(title_line.strip()))
+        left_title = len(title_line) - len(title_line.lstrip(" "))
+        left_sep = len(sep_line) - len(sep_line.lstrip(" "))
+        self.assertLessEqual(left_sep, left_title)
+
+    def test_indent_paragraphs_adds_fullwidth_indent(self):
+        engine = TextLayoutEngine(content_width=30, indent_paragraphs=True)
+        lines = engine.wrap_paragraph("这是一段正文。")
+        self.assertTrue(lines[0].startswith("　　这是一段正文"))
+
+    def test_line_edit_cursor_movement_and_window_slicing(self):
+        from fanqie_reader.text_engine import apply_line_edit, slice_input_window
+
+        text, cur = "大唐造反", 4
+        text, cur, handled = apply_line_edit(text, cur, "KEY_LEFT")
+        self.assertTrue(handled)
+        self.assertEqual(cur, 3)
+        text, cur, _ = apply_line_edit(text, cur, "KEY_LEFT")
+        self.assertEqual(cur, 2)
+        text, cur, _ = apply_line_edit(text, cur, "李")
+        self.assertEqual((text, cur), ("大唐李造反", 3))
+        text, cur, _ = apply_line_edit(text, cur, "KEY_BACKSPACE")
+        self.assertEqual((text, cur), ("大唐造反", 2))
+        text, cur, _ = apply_line_edit(text, cur, "KEY_END")
+        self.assertEqual(cur, 4)
+
+        vis, offset = slice_input_window("一二三四五六七八", 3, 10)
+        self.assertEqual(offset, 6)
+        self.assertLessEqual(str_visual_width(vis), 10)
+
 if __name__ == "__main__":
     unittest.main()

@@ -456,5 +456,46 @@
       "retryMinInterval": 1500,
       "retryMaxInterval": 3000
     }
+  },
+  {
+    "url": "https://ixdzs8.com/",
+    "name": "爱下电子书",
+    "comment": "搜索 GET /bsearch?q=%s；完整目录需 POST /novel/html 传 bid=%s；Python urllib 易触发 TLS 指纹 403，需走 curl (HTTP/2)",
+    "httpClient": "curl",
+    "search": {
+      "url": "https://ixdzs8.com/bsearch?q=%s",
+      "method": "get",
+      "result": "ul.u-list > li",
+      "bookName": "h3.bname > a",
+      "author": "span.bauthor > a",
+      "latestChapter": "p.l-last > a",
+      "lastUpdateTime": "p.l-last > span.l-time",
+      "intro": "p.l-p2"
+    },
+    "book": {
+      "url": "https://ixdzs8.com/read/(\\d+)/"
+    },
+    "toc": {
+      "url": "https://ixdzs8.com/novel/html",
+      "method": "post",
+      "data": "{bid: %s}",
+      "baseUri": "https://ixdzs8.com/read/%s/",
+      "item": "li > a"
+    },
+    "chapter": {
+      "title": "article.page-content > h2",
+      "content": "article.page-content > section",
+      "paragraphTagClosed": true,
+      "filterTxt": "\\(本章完\\)",
+      "filterTag": "script, .cf-feed-box, .chapter-meta"
+    },
+    "crawl": {
+      "concurrency": 6,
+      "minInterval": 200,
+      "maxInterval": 600,
+      "maxAttempts": 3,
+      "retryMinInterval": 1000,
+      "retryMaxInterval": 2000
+    }
   }
 ]

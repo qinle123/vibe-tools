@@ -5,7 +5,10 @@ from typing import List, Optional, Tuple
 from ..models import Book, Chapter, SourceBook
 from ..sources import SourceManager
 from ..storage import StorageManager
-from ..text_engine import str_visual_width, truncate_to_width, pad_to_width
+from ..text_engine import (
+    str_visual_width, truncate_to_width, pad_to_width,
+    apply_line_edit, slice_input_window,
+)
 from .terminal import (
     TerminalApp,
     RESET, BOLD, INVERSE,
@@ -34,6 +37,7 @@ class DownloadView:
         self.is_switch_source = is_switch_source
 
         self.query: str = book.title
+        self.query_cursor: int = len(book.title)
         self.results: List[SourceBook] = []
         self.cursor_pos: int = 0
         self.top_offset: int = 0
@@ -130,6 +134,7 @@ class DownloadView:
             rows,
             getattr(self.term, "winch_epoch", 0),
             self.query,
+            self.query_cursor,
             self.editing_query,
             self.cursor_pos,
             self.top_offset,
@@ -154,11 +159,12 @@ class DownloadView:
         buffer.append(f"\033[K{INVERSE}{BOLD}{pad_to_width(truncate_to_width(header, safe_width), safe_width)}{RESET}\n")
 
         # 2. 搜索词 / 状态栏
+        q_cursor_offset = 0
         if self.editing_query:
             prompt = " 修改搜索词: "
             hint = "[Enter重搜 | Esc取消]"
             avail_q = max(4, safe_width - str_visual_width(prompt) - str_visual_width(hint) - 1)
-            q_disp = truncate_to_width(self.query, avail_q)
+            q_disp, q_cursor_offset = slice_input_window(self.query, self.query_cursor, avail_q)
             q_gap = max(1, safe_width - str_visual_width(prompt) - str_visual_width(q_disp) - str_visual_width(hint))
             line2 = f"{prompt}{FG_YELLOW}{BOLD}{q_disp}{RESET}{' ' * q_gap}{FG_GRAY}{hint}{RESET}"
             buffer.append(f"\033[K{line2}\n")
@@ -220,7 +226,7 @@ class DownloadView:
 
         self.term.write("".join(buffer))
         if self.editing_query:
-            cur_col = min(safe_width, 1 + str_visual_width(" 修改搜索词: ") + str_visual_width(self.query))
+            cur_col = min(safe_width, 1 + str_visual_width(" 修改搜索词: ") + q_cursor_offset)
             self.term.move_cursor(cur_col, 2)
             self.term.show_cursor()
         else:
@@ -247,12 +253,10 @@ class DownloadView:
                     elif key == KEY_ENTER:
                         self.editing_query = False
                         self._search_sources()
-                    elif key == KEY_BACKSPACE:
-                        self.query = self.query[:-1]
-                    elif key == "\x15":
-                        self.query = ""
-                    elif not key.startswith("KEY_") and (ord(key[0]) >= 32 or ord(key[0]) > 127):
-                        self.query += key
+                    else:
+                        self.query, self.query_cursor, _ = apply_line_edit(
+                            self.query, self.query_cursor, key
+                        )
                     continue
 
                 if key in ("q", KEY_ESC):

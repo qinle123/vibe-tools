@@ -109,5 +109,24 @@ class TestStorage(unittest.TestCase):
         self.assertTrue(cloud_item.is_cloud_book())
         self.assertFalse(local_item.is_cloud_book())
 
+    def test_merge_books_moves_cache_source_and_newer_progress(self):
+        src = Book(book_id="local_abc", title="大唐：李世民求我造反", author="天下乐", source_name="爱下电子书", source_url="https://ixdzs8.com/read/479043/", chapter_total=1436)
+        dst = Book(book_id="7143506226230332447", title="大唐：李世民求我造反", author="天下乐", chapter_total=1400)
+        self.storage.add_to_shelf(src, added_at=100.0, in_cloud_shelf=False)
+        self.storage.add_to_shelf(dst, added_at=200.0, in_cloud_shelf=True)
+        self.storage.save_chapters_meta("local_abc", [Chapter("ch_00000", "第1章 大唐", index=0)])
+        self.storage.save_chapter_cache("local_abc", "ch_00000", "第1章 大唐", "正文内容")
+        self.storage.update_progress("local_abc", 0, "ch_00000", "第1章 大唐", 12, src)
+
+        merged = self.storage.merge_books("local_abc", "7143506226230332447")
+        self.assertIsNotNone(merged)
+        self.assertFalse(self.storage.is_in_shelf("local_abc"))
+        self.assertTrue(self.storage.is_book_downloaded("7143506226230332447"))
+        self.assertEqual(self.storage.get_chapter_cache("7143506226230332447", "ch_00000"), ("第1章 大唐", "正文内容"))
+        self.assertEqual(merged.book.source_name, "爱下电子书")
+        self.assertEqual(merged.last_chapter_title, "第1章 大唐")
+        self.assertEqual(merged.line_offset, 12)
+        self.assertTrue(merged.is_cloud_book())
+
 if __name__ == "__main__":
     unittest.main()

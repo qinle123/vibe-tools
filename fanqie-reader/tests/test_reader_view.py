@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 from fanqie_reader.models import Book, Chapter
 from fanqie_reader.storage import StorageManager
 from fanqie_reader.ui.reader_view import ReaderView
-from fanqie_reader.ui.terminal import BG_YELLOW, KEY_UP, KEY_DOWN
+from fanqie_reader.ui.terminal import BG_SOFT, BG_YELLOW, KEY_UP, KEY_DOWN
 from fanqie_reader.text_engine import str_visual_width
 
 
@@ -242,6 +242,25 @@ class TestReaderView(unittest.TestCase):
             saved = storage.get_shelf_item("101")
             self.assertIsNotNone(saved)
             self.assertEqual(saved.line_offset, 5)
+
+    def test_zen_mode_and_indent_toggle_with_soft_bars(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage = StorageManager(directory)
+            book = Book("101", "大唐")
+            storage.add_to_shelf(book)
+            storage.save_chapters_meta("101", [Chapter("c1", "第一章")])
+            storage.save_chapter_cache("101", "c1", "第一章", "第一段正文。\n第二段正文。\n" * 20)
+
+            terminal = MockTerminal(keys=["i", "z", "q"], size=(58, 12))
+            reader = ReaderView(terminal, storage, book, [Chapter("c1", "第一章")])
+            reader._prefetch_next_chapter = MagicMock()
+            reader.run()
+
+            all_out = "".join(terminal.output)
+            self.assertIn(BG_SOFT, all_out)
+            self.assertTrue(reader.layout_engine.indent_paragraphs)
+            self.assertTrue(reader.zen_mode)
+            self.assertTrue(any("　　第一段正文" in line for line in reader.formatted_lines))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 from __future__ import annotations
 import json
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
@@ -246,14 +248,85 @@ class SourceManager:
                 return r
         return None
 
+    @staticmethod
+    def _use_curl(rule: Dict[str, Any]) -> bool:
+        return str(rule.get("httpClient", "") or "").lower() == "curl"
+
+    def _curl_request(
+        self,
+        url: str,
+        method: str = "GET",
+        form_data: Optional[Dict[str, str]] = None,
+        referer: str = "",
+        cookies: str = "",
+        timeout: Optional[int] = None,
+    ) -> Tuple[str, str]:
+        """Perform HTTP request via system curl (supports HTTP/2 & browser-like TLS)."""
+        curl_bin = shutil.which("curl")
+        if not curl_bin:
+            raise RuntimeError("系统未找到 curl 命令")
+
+        req_timeout = timeout or self.timeout
+        cmd: List[str] = [
+            curl_bin,
+            "-sS",
+            "-L",
+            "--max-time",
+            str(req_timeout),
+            "-A",
+            DEFAULT_HEADERS["User-Agent"],
+            "-H",
+            f"Accept: {DEFAULT_HEADERS['Accept']}",
+            "-H",
+            f"Accept-Language: {DEFAULT_HEADERS['Accept-Language']}",
+            "-w",
+            "\n%{http_code}\t%{url_effective}",
+        ]
+        if referer:
+            cmd.extend(["-e", referer])
+        if cookies:
+            cmd.extend(["-H", f"Cookie: {cookies}"])
+        if method.upper() == "POST":
+            cmd.extend(["-X", "POST", "--data", urllib.parse.urlencode(form_data or {})])
+        cmd.append(url)
+
+        last_err: Optional[Exception] = None
+        for attempt in range(self.retries):
+            try:
+                proc = subprocess.run(cmd, capture_output=True, timeout=req_timeout + 5)
+                if proc.returncode != 0:
+                    err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(err_msg or f"curl exit {proc.returncode}")
+                raw = proc.stdout
+                sep_idx = raw.rfind(b"\n")
+                if sep_idx == -1:
+                    raise RuntimeError("curl 输出格式异常")
+                body_bytes = raw[:sep_idx]
+                meta = raw[sep_idx + 1 :].decode("utf-8", errors="replace").strip()
+                status_str, _, final_url = meta.partition("\t")
+                status_code = int(status_str) if status_str.isdigit() else 0
+                if status_code >= 400:
+                    raise RuntimeError(f"HTTP Error {status_code}")
+                return _decode_html(body_bytes), (final_url or url)
+            except Exception as e:
+                last_err = e
+                time.sleep(0.3 * (attempt + 1))
+        raise RuntimeError(f"curl请求失败 ({url}): {last_err}")
+
     def _http_get(
         self,
         url: str,
         referer: str = "",
         cookies: str = "",
         timeout: Optional[int] = None,
+        use_curl: bool = False,
     ) -> Tuple[str, str]:
         """Perform HTTP GET and return (decoded_html, final_url)."""
+        if use_curl:
+            return self._curl_request(
+                url, method="GET", referer=referer, cookies=cookies, timeout=timeout
+            )
+
         headers = dict(DEFAULT_HEADERS)
         if referer:
             headers["Referer"] = referer
@@ -269,6 +342,13 @@ class SourceManager:
                     raw = resp.read()
                     ct = resp.headers.get("Content-Type", "")
                     return _decode_html(raw, ct), resp.geturl()
+            except urllib.error.HTTPError as e:
+                if e.code == 403 and shutil.which("curl"):
+                    return self._curl_request(
+                        url, method="GET", referer=referer, cookies=cookies, timeout=timeout
+                    )
+                last_err = e
+                time.sleep(0.3 * (attempt + 1))
             except Exception as e:
                 last_err = e
                 time.sleep(0.3 * (attempt + 1))
@@ -281,8 +361,19 @@ class SourceManager:
         referer: str = "",
         cookies: str = "",
         timeout: Optional[int] = None,
+        use_curl: bool = False,
     ) -> Tuple[str, str]:
         """Perform HTTP POST and return (decoded_html, final_url)."""
+        if use_curl:
+            return self._curl_request(
+                url,
+                method="POST",
+                form_data=form_data,
+                referer=referer,
+                cookies=cookies,
+                timeout=timeout,
+            )
+
         headers = dict(DEFAULT_HEADERS)
         if referer:
             headers["Referer"] = referer
@@ -300,6 +391,18 @@ class SourceManager:
                     raw = resp.read()
                     ct = resp.headers.get("Content-Type", "")
                     return _decode_html(raw, ct), resp.geturl()
+            except urllib.error.HTTPError as e:
+                if e.code == 403 and shutil.which("curl"):
+                    return self._curl_request(
+                        url,
+                        method="POST",
+                        form_data=form_data,
+                        referer=referer,
+                        cookies=cookies,
+                        timeout=timeout,
+                    )
+                last_err = e
+                time.sleep(0.3 * (attempt + 1))
             except Exception as e:
                 last_err = e
                 time.sleep(0.3 * (attempt + 1))
@@ -319,18 +422,19 @@ class SourceManager:
         cookies = str(search_cfg.get("cookies", "") or "")
         timeout = int(search_cfg.get("timeout", self.timeout) or self.timeout)
         timeout = min(timeout, 15)
+        use_curl = self._use_curl(rule)
 
         if method == "post":
             data_tpl = str(search_cfg.get("data", "{searchkey: %s}"))
             form = _parse_post_data(data_tpl, keyword.strip())
             html, final_url = self._http_post(
-                search_url, form, referer=base_url, cookies=cookies, timeout=timeout
+                search_url, form, referer=base_url, cookies=cookies, timeout=timeout, use_curl=use_curl
             )
         else:
             q_enc = urllib.parse.quote(keyword.strip())
             target_url = search_url.replace("%s", q_enc)
             html, final_url = self._http_get(
-                target_url, referer=base_url, cookies=cookies, timeout=timeout
+                target_url, referer=base_url, cookies=cookies, timeout=timeout, use_curl=use_curl
             )
 
         soup = BeautifulSoup(html, "html.parser")
@@ -407,24 +511,29 @@ class SourceManager:
 
     # ------------------ 目录解析 ------------------
 
-    def _resolve_toc_entry(self, rule: Dict[str, Any], book_url: str) -> Tuple[str, str]:
-        """Resolve (toc_url, base_uri) following so-novel book.url / toc.url / toc.baseUri."""
+    def _extract_book_id(self, rule: Dict[str, Any], book_url: str) -> str:
+        """Extract book_id from book_url using rule['book']['url'] regex."""
         book_cfg = rule.get("book", {})
-        toc_cfg = rule.get("toc", {})
-        base_uri = str(toc_cfg.get("baseUri", "") or "")
-        toc_url_tpl = str(toc_cfg.get("url", "") or "")
         book_url_re = str(book_cfg.get("url", "") or "").split("@js:")[0].strip()
-
-        book_id = None
         if book_url_re:
             m = re.search(book_url_re, book_url)
             if m and m.groups():
-                book_id = m.group(1)
+                return m.group(1)
+        return ""
+
+    def _resolve_toc_entry(self, rule: Dict[str, Any], book_url: str) -> Tuple[str, str]:
+        """Resolve (toc_url, base_uri) following so-novel book.url / toc.url / toc.baseUri."""
+        toc_cfg = rule.get("toc", {})
+        base_uri = str(toc_cfg.get("baseUri", "") or "")
+        toc_url_tpl = str(toc_cfg.get("url", "") or "")
+        book_id = self._extract_book_id(rule, book_url)
 
         if book_id and base_uri and "%s" in base_uri:
             base_uri = base_uri.replace("%s", book_id)
         if book_id and toc_url_tpl and "%s" in toc_url_tpl:
             toc_url = toc_url_tpl.replace("%s", book_id)
+        elif toc_url_tpl and "%s" not in toc_url_tpl:
+            toc_url = toc_url_tpl
         else:
             toc_url = book_url
 
@@ -472,10 +581,22 @@ class SourceManager:
         item_sel = str(toc_cfg.get("item", "") or "")
         next_sel = str(toc_cfg.get("nextPage", "") or "")
         cookies = str(rule.get("search", {}).get("cookies", "") or "")
-        base_referer = str(rule.get("url", "") or book_url)
+        base_referer = str(book_url or rule.get("url", ""))
+        use_curl = self._use_curl(rule)
 
         toc_url, base_uri = self._resolve_toc_entry(rule, book_url)
-        html, final_url = self._http_get(toc_url, referer=base_referer, cookies=cookies)
+        toc_method = str(toc_cfg.get("method", "get") or "get").lower()
+        if toc_method == "post":
+            book_id = self._extract_book_id(rule, book_url)
+            data_tpl = str(toc_cfg.get("data", "") or "{bid: %s}")
+            form = _parse_post_data(data_tpl, book_id)
+            html, final_url = self._http_post(
+                toc_url, form, referer=base_referer, cookies=cookies, use_curl=use_curl
+            )
+        else:
+            html, final_url = self._http_get(
+                toc_url, referer=base_referer, cookies=cookies, use_curl=use_curl
+            )
         effective_base = base_uri if base_uri != toc_url else (final_url or toc_url)
 
         page_urls: List[str] = [toc_url]
@@ -529,7 +650,7 @@ class SourceManager:
                 if purl in visited:
                     continue
                 visited.add(purl)
-                phtml = html if idx_p == 0 else self._http_get(purl, referer=toc_url, cookies=cookies)[0]
+                phtml = html if idx_p == 0 else self._http_get(purl, referer=toc_url, cookies=cookies, use_curl=use_curl)[0]
                 _extract_page(phtml, purl)
         else:
             cur_url: Optional[str] = toc_url
@@ -542,7 +663,7 @@ class SourceManager:
                 if not nxt_url or nxt_url in visited:
                     break
                 cur_url = nxt_url
-                cur_html, _ = self._http_get(cur_url, referer=toc_url, cookies=cookies)
+                cur_html, _ = self._http_get(cur_url, referer=toc_url, cookies=cookies, use_curl=use_curl)
 
         if toc_cfg.get("isDesc"):
             raw_entries.reverse()
@@ -613,6 +734,7 @@ class SourceManager:
         referer = str(rule.get("url", "") or chapter_url)
         timeout = int(ch_cfg.get("timeout", self.timeout) or self.timeout)
         timeout = min(timeout, 15)
+        use_curl = self._use_curl(rule)
 
         visited = set()
         cur_url: Optional[str] = chapter_url
@@ -623,7 +745,9 @@ class SourceManager:
             if not cur_url or cur_url in visited:
                 break
             visited.add(cur_url)
-            html, final_url = self._http_get(cur_url, referer=referer, cookies=cookies, timeout=timeout)
+            html, final_url = self._http_get(
+                cur_url, referer=referer, cookies=cookies, timeout=timeout, use_curl=use_curl
+            )
             soup = BeautifulSoup(html, "html.parser")
 
             if not chapter_title and title_sel:

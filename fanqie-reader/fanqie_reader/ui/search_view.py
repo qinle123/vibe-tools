@@ -5,7 +5,10 @@ from typing import List, Optional
 from ..models import Book, SourceBook, make_local_book_id
 from ..sources import SourceManager
 from ..storage import StorageManager
-from ..text_engine import str_visual_width, truncate_to_width, pad_to_width
+from ..text_engine import (
+    str_visual_width, truncate_to_width, pad_to_width,
+    apply_line_edit, slice_input_window,
+)
 from .terminal import (
     TerminalApp,
     RESET, BOLD, INVERSE,
@@ -31,6 +34,7 @@ class SearchView:
         self.storage = storage
 
         self.query: str = initial_query
+        self.query_cursor: int = len(initial_query)
         self.results: List[SourceBook] = []
         self.cursor_pos: int = 0
         self.top_offset: int = 0
@@ -163,6 +167,7 @@ class SearchView:
             rows,
             getattr(self.term, "winch_epoch", 0),
             self.query,
+            self.query_cursor,
             self.focus,
             self.cursor_pos,
             self.top_offset,
@@ -200,7 +205,7 @@ class SearchView:
         p_w = str_visual_width(prompt)
         s_w = str_visual_width(status_info)
         avail_q_w = max(4, safe_width - p_w - s_w - 2)
-        q_text = truncate_to_width(disp_q, avail_q_w)
+        q_text, q_cursor_offset = slice_input_window(disp_q, self.query_cursor, avail_q_w)
 
         s_gap = max(1, safe_width - p_w - str_visual_width(q_text) - s_w)
         search_bar = prompt + f"{q_color}{q_text}{RESET}" + (" " * s_gap) + f"{FG_GRAY}{truncate_to_width(status_info, max(1, safe_width - p_w - str_visual_width(q_text) - 1))}{RESET}"
@@ -287,7 +292,7 @@ class SearchView:
 
         self.term.write("".join(buffer))
         if self.focus == "input":
-            cursor_col = min(safe_width, 1 + p_w + str_visual_width(q_text))
+            cursor_col = min(safe_width, 1 + p_w + q_cursor_offset)
             self.term.move_cursor(cursor_col, 2)
             self.term.show_cursor()
         else:
@@ -339,13 +344,10 @@ class SearchView:
                             self.focus = "list"
                             self.cursor_pos = 0
                             self.top_offset = 0
-                    elif key == KEY_BACKSPACE:
-                        if self.query:
-                            self.query = self.query[:-1]
-                    elif key == "\x15":
-                        self.query = ""
-                    elif not key.startswith("KEY_") and (ord(key[0]) >= 32 or ord(key[0]) > 127):
-                        self.query += key
+                    else:
+                        self.query, self.query_cursor, _ = apply_line_edit(
+                            self.query, self.query_cursor, key
+                        )
                 else:
                     if key == KEY_PGUP:
                         self.cursor_pos = max(0, self.cursor_pos - list_height)

@@ -12,6 +12,9 @@ class TestSourcesEngine(unittest.TestCase):
         mgr = SourceManager()
         self.assertGreaterEqual(len(mgr.rules), 10)
         self.assertIsNotNone(mgr.get_rule_by_name("香书小说"))
+        ixdzs = mgr.get_rule_by_name("爱下电子书")
+        self.assertIsNotNone(ixdzs)
+        self.assertEqual(ixdzs.get("httpClient"), "curl")
 
     def test_decode_html_gbk_and_utf8(self):
         gbk_bytes = "<html><meta charset='gbk'><body>测试中文</body></html>".encode("gbk")
@@ -129,6 +132,46 @@ class TestSourcesEngine(unittest.TestCase):
                 gate.set()
                 self.assertTrue(task.done_event.wait(timeout=2.0))
                 self.assertEqual(task.status, "cancelled")
+
+    def test_post_toc_with_curl_rule(self):
+        mgr = SourceManager()
+        rule = mgr.get_rule_by_name("爱下电子书")
+        self.assertIsNotNone(rule)
+        toc_fragment = (
+            '<li><a href="/read/479043/p1.html">第1章 大唐</a></li>'
+            '<li><a href="/read/479043/p2.html">第2章 摊牌</a></li>'
+        )
+        with patch.object(
+            mgr, "_http_post", return_value=(toc_fragment, "https://ixdzs8.com/novel/html")
+        ) as mock_post:
+            chapters = mgr.fetch_toc(rule, "https://ixdzs8.com/read/479043/")
+
+        mock_post.assert_called_once()
+        _, kwargs = mock_post.call_args
+        self.assertEqual(mock_post.call_args[0][0], "https://ixdzs8.com/novel/html")
+        self.assertEqual(mock_post.call_args[0][1], {"bid": "479043"})
+        self.assertTrue(kwargs.get("use_curl"))
+        self.assertEqual(len(chapters), 2)
+        self.assertEqual(chapters[0].title, "第1章 大唐")
+        self.assertEqual(chapters[0].source_url, "https://ixdzs8.com/read/479043/p1.html")
+
+    def test_http_get_403_falls_back_to_curl(self):
+        import urllib.error
+
+        mgr = SourceManager(retries=1)
+        err_403 = urllib.error.HTTPError(
+            "https://ixdzs8.com/read/479043/", 403, "Forbidden", {}, None
+        )
+        with patch("urllib.request.urlopen", side_effect=err_403), patch(
+            "shutil.which", return_value="/usr/bin/curl"
+        ), patch.object(
+            mgr, "_curl_request", return_value=("<html>ok</html>", "https://ixdzs8.com/read/479043/")
+        ) as mock_curl:
+            html, final_url = mgr._http_get("https://ixdzs8.com/read/479043/")
+
+        self.assertEqual(html, "<html>ok</html>")
+        self.assertEqual(final_url, "https://ixdzs8.com/read/479043/")
+        mock_curl.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -1,15 +1,19 @@
 from __future__ import annotations
+import threading
 import time
 from datetime import datetime
 from typing import List, Optional, Tuple
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..models import ShelfItem, Book, Chapter
 from ..storage import StorageManager
 from ..api import FanqieAPI
 from ..auth import AuthManager
 from ..sources import SourceManager, SourceBook
-from ..text_engine import str_visual_width, truncate_to_width, pad_to_width
+from ..sync import sync_bookshelf, upload_item_progress
+from ..text_engine import (
+    str_visual_width, truncate_to_width, pad_to_width,
+    apply_line_edit, slice_input_window,
+)
 from .terminal import (
     TerminalApp,
     RESET, BOLD, DIM, INVERSE,
@@ -23,6 +27,7 @@ from .search_view import SearchView
 from .toc_view import TOCView
 from .login_view import LoginView
 from .download_view import DownloadView
+from .link_view import LinkBookView
 
 # This shelf entry is the audiobook feed for the text edition already in the cloud shelf.
 TEXT_EDITION_OVERRIDES = {
@@ -68,6 +73,7 @@ class ShelfView:
 
         self.filter_mode: bool = False
         self.filter_query: str = ""
+        self.filter_cursor: int = 0
 
         self.toast_msg: str = ""
         self.toast_time: float = 0.0
@@ -137,6 +143,7 @@ class ShelfView:
             self.top_offset,
             self.filter_mode,
             self.filter_query,
+            self.filter_cursor,
             self.confirm_delete_id,
             active_toast,
             dl_sig,
@@ -157,12 +164,17 @@ class ShelfView:
         buffer.append(f"\033[K{INVERSE}{BOLD}{pad_to_width(truncate_to_width(header, safe_width), safe_width)}{RESET}\n")
 
         # 2. 如果处于过滤模式，显示过滤条
+        f_cursor_offset = 0
         if self.filter_mode:
             f_prefix = " 🔍 过滤书架: "
             f_p_w = str_visual_width(f_prefix)
             f_hint = f"匹配 {len(display_items)} 本 [Enter阅读 | ESC退出]"
             f_h_w = str_visual_width(f_hint)
-            f_q = truncate_to_width(self.filter_query, max(4, safe_width - f_p_w - f_h_w - 1))
+            f_q, f_cursor_offset = slice_input_window(
+                self.filter_query,
+                self.filter_cursor,
+                max(4, safe_width - f_p_w - f_h_w - 1),
+            )
             f_gap = max(1, safe_width - f_p_w - str_visual_width(f_q) - f_h_w)
             f_line = f_prefix + f"{FG_YELLOW}{BOLD}{f_q}{RESET}" + (" " * f_gap) + f"{FG_GRAY}{f_hint}{RESET}"
             buffer.append(f"\033[K{f_line}\n")
@@ -261,7 +273,7 @@ class ShelfView:
                 b_left = " [Enter]阅读  [↑/↓]选书  [ESC]退出过滤"
                 b_right = " 过滤模式 "
             else:
-                b_left = " [Enter]阅读 [/]过滤 [s]搜书 [c]换源 [S]同步 [L]登录 [t]目录 [d]移除"
+                b_left = " [Enter]阅读 [/]过滤 [s]搜书 [c]换源 [b]关联 [S]同步 [L]登录 [t]目录 [d]移除"
                 b_right = " [q]退出 "
             if str_visual_width(b_left) + str_visual_width(b_right) + 1 > safe_width:
                 b_right = ""
@@ -272,7 +284,7 @@ class ShelfView:
         self.term.write("".join(buffer))
         if self.filter_mode:
             f_p_w = str_visual_width(" 🔍 过滤书架: ")
-            cur_col = min(safe_width, 1 + f_p_w + str_visual_width(self.filter_query))
+            cur_col = min(safe_width, 1 + f_p_w + f_cursor_offset)
             self.term.move_cursor(cur_col, 2)
             self.term.show_cursor()
         else:
@@ -290,75 +302,33 @@ class ShelfView:
         self.render()
         try:
             cookie_header = self.auth.get_cookie_header()
-            cloud_books = self.api.get_cloud_bookshelf(cookie_header)
-            cloud_progress = self.api.get_cloud_progress(cookie_header)
-            self.storage.apply_cloud_shelf_order(cloud_books)
 
-            pos_map = {str(p.get("book_id")): p for p in cloud_progress if p.get("book_id")}
+            def _on_progress(completed: int, total: int) -> None:
+                if completed % 3 == 0 or completed == total:
+                    self.toast_msg = f"正在同步云端书架 ({completed}/{total})..."
+                    self.toast_time = time.time() + 5.0
+                    self.render()
 
-            # 筛选本地尚未收录的书籍 ID
-            existing_ids = {it.book.book_id for it in self.shelf_items}
-            cloud_ids = list(dict.fromkeys(
-                str(r.get("book_id", "")) for r in cloud_books
-                if str(r.get("book_id", ""))
-            ))
-            cloud_times = {}
-            for row in cloud_books:
-                book_id = str(row.get("book_id", ""))
-                if book_id:
-                    cloud_times[book_id] = max(cloud_times.get(book_id, 0.0), float(row.get("last_operate_time", 0) or 0))
-            to_fetch_ids = [book_id for book_id in cloud_ids if book_id not in existing_ids]
-
-            new_books = 0
-            total_to_fetch = len(to_fetch_ids)
-
-            if total_to_fetch > 0:
-                completed_count = 0
-                with ThreadPoolExecutor(max_workers=8) as executor:
-                    future_to_id = {executor.submit(self.api.get_book_info, bid): bid for bid in to_fetch_ids}
-                    for future in as_completed(future_to_id):
-                        completed_count += 1
-                        try:
-                            book = future.result()
-                            self.storage.add_to_shelf(
-                                book,
-                                added_at=cloud_times.get(book.book_id),
-                                in_cloud_shelf=True,
-                            )
-                            new_books += 1
-                        except Exception:
-                            pass
-                        # 动态实时进度更新
-                        if completed_count % 3 == 0 or completed_count == total_to_fetch:
-                            self.toast_msg = f"正在同步云端书架 ({completed_count}/{total_to_fetch})..."
-                            self.toast_time = time.time() + 5.0
-                            self.render()
-
-            # 同步阅读进度
-            updated_pos = 0
-            for b_id, p_info in pos_map.items():
-                shelf_item = self.storage.get_shelf_item(b_id)
-                if not shelf_item:
-                    continue
-                c_item_id = str(p_info.get("item_id", ""))
-                c_index = int(p_info.get("index", 0) or 0)
-                c_time = float(p_info.get("read_timestamp", 0))
-
-                chapters = self.storage.get_chapters_meta(b_id)
-                if chapters and c_item_id:
-                    matched_index = next((i for i, chapter in enumerate(chapters) if chapter.item_id == c_item_id), None)
-                    if matched_index is not None:
-                        c_index = matched_index
-                if c_item_id:
-                    ch_title = f"第 {c_index + 1} 章"
-                    if chapters and 0 <= c_index < len(chapters):
-                        ch_title = chapters[c_index].title
-
-                    self.storage.update_cloud_progress(b_id, c_index, c_item_id, ch_title, c_time)
-                    updated_pos += 1
-
+            res = sync_bookshelf(
+                self.api,
+                self.storage,
+                cookie_header,
+                on_fetch_progress=_on_progress,
+            )
+            if res.new_books > 0 or res.merged_books > 0:
+                self.cursor_pos = 0
+                self.top_offset = 0
             self.reload_shelf()
-            self.show_toast(f"同步成功！新增 {new_books} 本书，对齐 {updated_pos} 本手机进度 ★", duration=4.0)
+            parts = [
+                f"新增 {res.new_books} 本",
+                f"对齐 {res.downloaded_progress} 本",
+                f"上传 {res.uploaded_progress} 本",
+            ]
+            if res.merged_books:
+                parts.append(f"合并 {res.merged_books} 本")
+            if res.failed_books:
+                parts.append(f"{res.failed_books} 本失败")
+            self.show_toast(f"同步成功！{'，'.join(parts)} ★", duration=4.0)
             self.render()
         except Exception as e:
             self.show_toast(f"同步失败: {e}", duration=4.0)
@@ -416,9 +386,55 @@ class ShelfView:
             on_switch_source=lambda b: self._switch_book_source(b, is_switch_source=True),
         )
         reader.run()
+        self._upload_progress_async(item.book.book_id)
         self.cursor_pos = 0
         self.top_offset = 0
         self.reload_shelf()
+
+    def _upload_progress_async(self, book_id: str) -> None:
+        """Upload reading progress in background for cloud shelf books only."""
+        if not self.auth.is_logged_in():
+            return
+        latest_item = self.storage.get_shelf_item(book_id)
+        if not latest_item or not latest_item.is_cloud_book():
+            return
+        cookie_header = self.auth.get_cookie_header()
+        if not cookie_header:
+            return
+        threading.Thread(
+            target=upload_item_progress,
+            args=(self.api, cookie_header, latest_item),
+            daemon=True,
+        ).start()
+
+    def _link_selected_book(self, item: ShelfItem) -> None:
+        """Manually merge a local book with a Fanqie cloud shelf book (even with different titles)."""
+        pick_cloud = not item.is_cloud_book()
+        if pick_cloud:
+            candidates = [it for it in self.shelf_items if it.is_cloud_book() and it.book.book_id != item.book.book_id]
+            empty_msg = "书架中暂无番茄云端书籍，请先按 [S] 同步手机书架"
+        else:
+            candidates = [it for it in self.shelf_items if not it.is_cloud_book() and it.book.book_id != item.book.book_id]
+            empty_msg = "当前没有可合并的纯本地书籍，若书名不同可按 [c] 换源并按 [/] 修改关键词"
+
+        if not candidates:
+            self.show_toast(empty_msg, duration=3.5)
+            return
+
+        picker = LinkBookView(self.term, item, candidates, pick_cloud=pick_cloud)
+        chosen = picker.run()
+        if not chosen:
+            return
+
+        local_item = item if pick_cloud else chosen
+        cloud_item = chosen if pick_cloud else item
+        merged = self.storage.merge_books(local_item.book.book_id, cloud_item.book.book_id)
+        if merged:
+            self._upload_progress_async(cloud_item.book.book_id)
+            self.cursor_pos = 0
+            self.top_offset = 0
+            self.reload_shelf()
+            self.show_toast(f"已关联合并《{cloud_item.book.title}》← 《{local_item.book.title}》 ★", duration=4.0)
 
     def _idle_timeout(self) -> float:
         timeout = 2.0
@@ -492,6 +508,7 @@ class ShelfView:
                         # ESC 退出过滤模式
                         self.filter_mode = False
                         self.filter_query = ""
+                        self.filter_cursor = 0
                         self.cursor_pos = 0
                         self.top_offset = 0
 
@@ -501,25 +518,21 @@ class ShelfView:
                             chosen = display_items[self.cursor_pos]
                             self._open_book_reader(chosen)
 
-                    elif key == KEY_BACKSPACE:
-                        if self.filter_query:
-                            self.filter_query = self.filter_query[:-1]
-                            self.cursor_pos = 0
-                            self.top_offset = 0
-                        else:
-                            # 已经删空，再按退格退出过滤模式
-                            self.filter_mode = False
+                    elif key == KEY_BACKSPACE and not self.filter_query:
+                        # 已经删空，再按退格退出过滤模式
+                        self.filter_mode = False
+                        self.filter_cursor = 0
 
-                    elif key == '\x15':  # Ctrl+U 清空过滤词
-                        self.filter_query = ""
-                        self.cursor_pos = 0
-                        self.top_offset = 0
-
-                    elif not key.startswith("KEY_") and (ord(key[0]) >= 32 or ord(key[0]) > 127):
-                        # 输入过滤文字（包括拼音和中文字符串），排除控制键
-                        self.filter_query += key
-                        self.cursor_pos = 0
-                        self.top_offset = 0
+                    else:
+                        new_q, new_cur, handled = apply_line_edit(
+                            self.filter_query, self.filter_cursor, key
+                        )
+                        if handled:
+                            if new_q != self.filter_query:
+                                self.cursor_pos = 0
+                                self.top_offset = 0
+                            self.filter_query = new_q
+                            self.filter_cursor = new_cur
 
                 # ── 普通主书架模式 ──
                 else:
@@ -546,6 +559,7 @@ class ShelfView:
                     elif key == '/':
                         self.filter_mode = True
                         self.filter_query = ""
+                        self.filter_cursor = 0
                         self.cursor_pos = 0
                         self.top_offset = 0
 
@@ -575,6 +589,11 @@ class ShelfView:
                             if res:
                                 self.show_toast(f"《{item.book.title}》已更新书源: {res[0].source_name}")
                             self.reload_shelf()
+
+                    # 按 b：手动关联本地书与番茄云端书（解决书名不同导致的割裂）
+                    elif key == 'b':
+                        if display_items and 0 <= self.cursor_pos < len(display_items):
+                            self._link_selected_book(display_items[self.cursor_pos])
 
                     # 按 L：官方账号扫码/Cookie登录
                     elif key in ('l', 'L'):

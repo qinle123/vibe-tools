@@ -77,8 +77,9 @@ def pad_to_width(s: str, target_width: int, fillchar: str = " ", align: str = "l
 class TextLayoutEngine:
     """针对中英文混排优化的终端排版引擎"""
 
-    def __init__(self, content_width: int = 76):
+    def __init__(self, content_width: int = 76, indent_paragraphs: bool = False):
         self.content_width = max(2, content_width)
+        self.indent_paragraphs = indent_paragraphs
 
     def set_content_width(self, width: int) -> None:
         self.content_width = max(2, width)
@@ -89,8 +90,10 @@ class TextLayoutEngine:
         if not paragraph.strip():
             return [""]
 
-        # 处理缩进：如果是自然段且未以全角空格开头，加上缩进
         text = paragraph
+        if self.indent_paragraphs and not text.startswith(("　", "  ")):
+            if self.content_width >= 8:
+                text = "　　" + text
         lines: List[str] = []
         cur_line = []
         cur_width = 0
@@ -137,10 +140,13 @@ class TextLayoutEngine:
             for line in self.wrap_paragraph(title):
                 pad = max(0, (self.content_width - str_visual_width(line)) // 2)
                 formatted_lines.append(" " * pad + line)
-            # 装饰分割线
+            # 装饰分割线：按真实列宽计算长度，确保对称居中且不超宽
+            sep_char_w = max(1, str_visual_width("─"))
             sep_width = min(self.content_width, max(t_width + 4, 16))
-            sep_pad = max(0, (self.content_width - sep_width) // 2)
-            formatted_lines.append(" " * sep_pad + "─" * (sep_width // 2))
+            sep_count = max(1, sep_width // sep_char_w)
+            actual_sep_w = sep_count * sep_char_w
+            sep_pad = max(0, (self.content_width - actual_sep_w) // 2)
+            formatted_lines.append(" " * sep_pad + "─" * sep_count)
             formatted_lines.append("")
 
         # 2. 正文段落排版
@@ -172,3 +178,42 @@ class TextLayoutEngine:
         """根据终端列宽，将排版好的行居中"""
         margin_left = max(0, (term_cols - self.content_width) // 2)
         return (" " * margin_left) + line
+
+
+def apply_line_edit(text: str, cursor: int, key: str) -> Tuple[str, int, bool]:
+    """Handle single-line text input with left/right/home/end cursor movement."""
+    cursor = max(0, min(cursor, len(text)))
+    if key in ("KEY_LEFT", "\x02"):
+        return text, max(0, cursor - 1), True
+    if key in ("KEY_RIGHT", "\x06"):
+        return text, min(len(text), cursor + 1), True
+    if key in ("KEY_HOME", "\x01"):
+        return text, 0, True
+    if key in ("KEY_END", "\x05"):
+        return text, len(text), True
+    if key == "KEY_BACKSPACE":
+        if cursor > 0:
+            return text[: cursor - 1] + text[cursor:], cursor - 1, True
+        return text, 0, True
+    if key == "\x15":  # Ctrl+U
+        return "", 0, True
+    if key and not key.startswith("KEY_") and (ord(key[0]) >= 32 or ord(key[0]) > 127):
+        return text[:cursor] + key + text[cursor:], cursor + len(key), True
+    return text, cursor, False
+
+
+def slice_input_window(text: str, cursor: int, max_width: int) -> Tuple[str, int]:
+    """Return (visible_slice, cursor_visual_offset) keeping cursor visible within max_width."""
+    if max_width <= 0:
+        return "", 0
+    cursor = max(0, min(cursor, len(text)))
+    if str_visual_width(text) <= max_width:
+        return text, str_visual_width(text[:cursor])
+
+    # Keep cursor inside the visible window by trimming from the left first, then right.
+    start = 0
+    while start < cursor and str_visual_width(text[start:cursor]) > max(0, max_width - 1):
+        start += 1
+    visible = truncate_to_width(text[start:], max_width)
+    cursor_offset = min(max_width, str_visual_width(text[start:cursor]))
+    return visible, cursor_offset

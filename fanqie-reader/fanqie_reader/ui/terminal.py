@@ -40,6 +40,7 @@ BG_MAGENTA = "\033[45m"
 BG_CYAN = "\033[46m"
 BG_WHITE = "\033[47m"
 BG_DARK_GRAY = "\033[100m"
+BG_SOFT = "\033[48;5;236m"
 
 # 按键常量
 KEY_UP = "KEY_UP"

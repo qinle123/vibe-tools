@@ -1,13 +1,13 @@
 from __future__ import annotations
 import sys
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
 
 from .api import FanqieAPI
 from .storage import StorageManager
 from .auth import AuthManager
 from .sources import SourceManager
+from .sync import sync_bookshelf
 from .ui.terminal import TerminalApp
 from .ui.shelf_view import ShelfView
 from .ui.search_view import SearchView
@@ -27,71 +27,23 @@ def headless_sync(api: FanqieAPI, storage: StorageManager, auth: AuthManager) ->
     print(f"[*] 正在为用户 [{auth.get_display_name()}] 同步云端书架与阅读进度...")
     cookie_header = auth.get_cookie_header()
     try:
-        cloud_books = api.get_cloud_bookshelf(cookie_header)
-        cloud_progress = api.get_cloud_progress(cookie_header)
-        storage.apply_cloud_shelf_order(cloud_books)
-        pos_map = {str(p.get("book_id")): p for p in cloud_progress if p.get("book_id")}
+        def _on_progress(done: int, total: int) -> None:
+            if done == 1:
+                print(f"[*] 检测到 {total} 本手机端新增书籍，正在并发拉取元数据...")
+            if done % 10 == 0 or done == total:
+                print(f"    进度: {done}/{total}")
 
-        shelf_items = storage.load_shelf()
-        existing_ids = {it.book.book_id for it in shelf_items}
-        cloud_ids = list(dict.fromkeys(
-            str(r.get("book_id", "")) for r in cloud_books
-            if str(r.get("book_id", ""))
-        ))
-        cloud_times = {}
-        for row in cloud_books:
-            book_id = str(row.get("book_id", ""))
-            if book_id:
-                cloud_times[book_id] = max(cloud_times.get(book_id, 0.0), float(row.get("last_operate_time", 0) or 0))
-        to_fetch_ids = [book_id for book_id in cloud_ids if book_id not in existing_ids]
-
-        new_books = 0
-        total_to_fetch = len(to_fetch_ids)
-
-        if total_to_fetch > 0:
-            print(f"[*] 检测到 {total_to_fetch} 本手机端新增书籍，正在并发拉取元数据...")
-            completed_count = 0
-            with ThreadPoolExecutor(max_workers=8) as executor:
-                future_to_id = {executor.submit(api.get_book_info, bid): bid for bid in to_fetch_ids}
-                for future in as_completed(future_to_id):
-                    completed_count += 1
-                    try:
-                        book = future.result()
-                        storage.add_to_shelf(
-                            book,
-                            added_at=cloud_times.get(book.book_id),
-                            in_cloud_shelf=True,
-                        )
-                        new_books += 1
-                    except Exception:
-                        pass
-                    if completed_count % 10 == 0 or completed_count == total_to_fetch:
-                        print(f"    进度: {completed_count}/{total_to_fetch}")
-
-        # 对齐阅读进度
-        updated_pos = 0
-        for b_id, p_info in pos_map.items():
-            shelf_item = storage.get_shelf_item(b_id)
-            if not shelf_item:
-                continue
-            c_item_id = str(p_info.get("item_id", ""))
-            c_index = int(p_info.get("index", 0) or 0)
-            c_time = float(p_info.get("read_timestamp", 0))
-
-            chapters = storage.get_chapters_meta(b_id)
-            if chapters and c_item_id:
-                matched_index = next((i for i, chapter in enumerate(chapters) if chapter.item_id == c_item_id), None)
-                if matched_index is not None:
-                    c_index = matched_index
-            if c_item_id:
-                ch_title = f"第 {c_index + 1} 章"
-                if chapters and 0 <= c_index < len(chapters):
-                    ch_title = chapters[c_index].title
-
-                storage.update_cloud_progress(b_id, c_index, c_item_id, ch_title, c_time)
-                updated_pos += 1
-
-        print(f"[✔] 同步成功！新增 {new_books} 本云端藏书，对齐 {updated_pos} 本手机阅读进度。")
+        res = sync_bookshelf(api, storage, cookie_header, on_fetch_progress=_on_progress)
+        parts = [
+            f"新增 {res.new_books} 本云端藏书",
+            f"对齐 {res.downloaded_progress} 本手机进度",
+            f"上传 {res.uploaded_progress} 本本地进度",
+        ]
+        if res.merged_books:
+            parts.append(f"合并 {res.merged_books} 本同名本地书")
+        if res.failed_books:
+            parts.append(f"{res.failed_books} 本拉取失败")
+        print(f"[✔] 同步成功！{'，'.join(parts)}。")
     except Exception as e:
         print(f"[✘] 同步失败: {e}")
 
