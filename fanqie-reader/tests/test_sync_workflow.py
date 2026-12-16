@@ -95,10 +95,10 @@ class TestSyncWorkflow(unittest.TestCase):
             shelf = storage.load_shelf()
             self.assertEqual([item.book.book_id for item in shelf], ["brand_new", "old"])
 
-    def test_bidirectional_sync_uploads_cloud_book_and_skips_local_only_book(self):
+    def test_sync_does_not_upload_progress_and_preserves_newer_local_progress(self):
         uploaded = []
 
-        class BiDirAPI:
+        class NoUploadAPI:
             def get_cloud_bookshelf(self, _cookie):
                 return [{"book_id": "cloud_1", "last_operate_time": 100}]
 
@@ -117,24 +117,25 @@ class TestSyncWorkflow(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             storage = StorageManager(directory)
-            # 云端书：本地进度 (500) 新于云端 (200)，且使用外部书源章节 ID ch_00004
+            # 云端书：本地进度 (500) 新于云端 (200)，不再上传且保留本地较新进度
             c_item = storage.add_to_shelf(Book("cloud_1", "云端书"), added_at=100, in_cloud_shelf=True)
             c_item.last_chapter_index = 4
             c_item.last_chapter_id = "ch_00004"
             c_item.last_chapter_title = "第5章"
             c_item.last_read_time = 500.0
 
-            # 纯本地书：不在番茄远程书架，绝不上传
             l_item = storage.add_to_shelf(Book("local_1", "纯本地书"), added_at=100, in_cloud_shelf=False)
             l_item.last_chapter_index = 10
             l_item.last_chapter_id = "ch_00010"
             l_item.last_read_time = 600.0
             storage.save_shelf([c_item, l_item])
 
-            res = sync_bookshelf(BiDirAPI(), storage, "session=ok")
-            self.assertEqual(res.uploaded_progress, 1)
-            self.assertEqual(uploaded, [("cloud_1", "9005", 4, 500)])
-            self.assertFalse(upload_item_progress(BiDirAPI(), "session=ok", l_item))
+            res = sync_bookshelf(NoUploadAPI(), storage, "session=ok")
+            self.assertEqual(res.uploaded_progress, 0)
+            self.assertEqual(uploaded, [])
+            saved_cloud = storage.get_shelf_item("cloud_1")
+            self.assertEqual(saved_cloud.last_chapter_index, 4)
+            self.assertEqual(saved_cloud.last_read_time, 500.0)
 
     def test_api_resolve_official_chapter_matches_title_and_falls_back_to_index(self):
         from unittest.mock import patch
@@ -187,10 +188,12 @@ class TestSyncWorkflow(unittest.TestCase):
 
             res = sync_bookshelf(MergeSyncAPI(), storage, "session=ok")
             self.assertEqual(res.merged_books, 1)
-            self.assertEqual(res.uploaded_progress, 1)
+            self.assertEqual(res.uploaded_progress, 0)
             self.assertFalse(storage.is_in_shelf("local_80153f29a371"))
             self.assertTrue(storage.is_book_downloaded("7143506226230332447"))
-            self.assertEqual(uploaded, [("7143506226230332447", "7005", 4)])
+            self.assertEqual(uploaded, [])
+            merged_cloud = storage.get_shelf_item("7143506226230332447")
+            self.assertEqual(merged_cloud.last_chapter_index, 4)
 
 
 if __name__ == "__main__":

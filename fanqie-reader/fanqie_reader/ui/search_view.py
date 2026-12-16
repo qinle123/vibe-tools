@@ -1,6 +1,7 @@
 from __future__ import annotations
+import threading
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from ..models import Book, SourceBook, make_local_book_id
 from ..sources import SourceManager
@@ -87,27 +88,60 @@ class SearchView:
 
         self.is_searching = True
         self.error_msg = ""
-        self.search_status = "正在检索可用书源..."
+        self.search_status = "正在检索可用书源... [Esc取消]"
         self.render()
 
-        def _on_progress(done: int, total: int, src_name: str) -> None:
-            self.search_status = f"正在搜索 ({done}/{total}): {src_name}..."
-            self.render()
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        status_lock = threading.Lock()
+        result_box: Dict[str, Any] = {"hits": [], "error": None}
 
-        try:
-            self.results = self.source_manager.search_all(
-                self.query.strip(),
-                on_progress=_on_progress,
-            )
+        def _on_progress(done: int, total: int, src_name: str) -> None:
+            with status_lock:
+                if cancel_event.is_set():
+                    return
+                self.search_status = f"正在搜索 ({done}/{total}): {src_name}... [Esc取消]"
+
+        def _worker() -> None:
+            try:
+                result_box["hits"] = self.source_manager.search_all(
+                    self.query.strip(),
+                    on_progress=_on_progress,
+                    cancel_event=cancel_event,
+                )
+            except Exception as e:
+                if not cancel_event.is_set():
+                    result_box["error"] = e
+            finally:
+                done_event.set()
+
+        threading.Thread(target=_worker, daemon=True).start()
+        if not done_event.wait(0.02):
+            while not done_event.is_set():
+                with status_lock:
+                    self.render()
+                key = self.term.read_key(0.06)
+                if key == KEY_ESC:
+                    cancel_event.set()
+                    if hasattr(self.source_manager, "cancel_search"):
+                        self.source_manager.cancel_search(cancel_event)
+                    self.is_searching = False
+                    with status_lock:
+                        self.search_status = ""
+                    self.show_toast("已取消搜索")
+                    return
+
+        if result_box["error"] is not None:
+            self.results = []
+            self.error_msg = f"搜索出错: {result_box['error']}"
+            self.focus = "input"
+        else:
+            self.results = result_box["hits"]
             self.cursor_pos = 0
             self.top_offset = 0
             if not self.results:
                 self.error_msg = f"未在可用书源中找到与 '{self.query}' 相关的书籍。"
             self.focus = "list" if self.results else "input"
-        except Exception as e:
-            self.results = []
-            self.error_msg = f"搜索出错: {e}"
-            self.focus = "input"
 
         self.is_searching = False
         self.search_status = ""
@@ -118,25 +152,30 @@ class SearchView:
             self.storage.add_to_shelf(book)
             return book
 
-        # 先加入书架，确保后台静默下载时书架立即可见进度
-        self.storage.add_to_shelf(book)
+        was_in_shelf = self.storage.is_in_shelf(book.book_id)
         task = self.source_manager.start_download(sb, self.storage, book)
 
         self.is_searching = True
         self.error_msg = ""
         try:
-            while not task.done_event.wait(0.1):
+            while not task.done_event.is_set():
                 if task.status == "fetching_toc":
-                    self.search_status = f"[{sb.source_name}] 解析目录... [Esc后台下载]"
+                    self.search_status = f"[{sb.source_name}] 解析目录... [Esc取消]"
                 else:
                     fail_note = f" 失{task.failed}" if task.failed else ""
                     self.search_status = (
-                        f"下载 [{sb.source_name}] {task.done}/{task.total} ({task.percent}%){fail_note} [Esc后台]"
+                        f"下载 [{sb.source_name}] {task.done}/{task.total} ({task.percent}%){fail_note} [Esc取消]"
                     )
                 self.render()
-                key = self.term.read_key(0.05)
+                if task.done_event.wait(0.02):
+                    break
+                key = self.term.read_key(0.06)
                 if key == KEY_ESC:
-                    # 退出搜书页但保留后台任务静默继续下载
+                    self.source_manager.cancel_download(book.book_id)
+                    if not was_in_shelf:
+                        self.storage.remove_from_shelf(book.book_id)
+                        self.storage.clear_book_cache(book.book_id)
+                    self.show_toast("已取消下载")
                     return None
 
             if task.status == "done":

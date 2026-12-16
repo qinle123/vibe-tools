@@ -262,6 +262,40 @@ class TestReaderView(unittest.TestCase):
             self.assertTrue(reader.zen_mode)
             self.assertTrue(any("　　第一段正文" in line for line in reader.formatted_lines))
 
+    def test_r_key_on_empty_chapters_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as directory:
+            terminal = MockTerminal(keys=["r", "q"])
+            reader = ReaderView(terminal, StorageManager(directory), Book("101", "空书"), [])
+            reader.run()
+
+    def test_prefetch_skips_when_next_chapter_already_cached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage = StorageManager(directory)
+            storage.save_chapter_cache("101", "c1", "第一章", "正文1")
+            storage.save_chapter_cache("101", "c2", "第二章", "正文2")
+            reader = ReaderView(
+                MockTerminal(), storage, Book("101", "测试书"),
+                [Chapter("c1", "第一章"), Chapter("c2", "第二章")],
+            )
+            with patch("threading.Thread") as mock_thread:
+                reader.load_current_chapter(reset_offset=True)
+                mock_thread.assert_not_called()
+
+    def test_scroll_uses_rendered_line_cache_without_re_truncating_cached_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            storage = StorageManager(directory)
+            storage.save_chapter_cache("101", "c1", "第一章", "".join(f"第{i}段测试正文。\n" for i in range(40)))
+            terminal = MockTerminal(keys=["j", "k", "j", "q"], size=(65, 12))
+            reader = ReaderView(terminal, storage, Book("101", "测试书"), [Chapter("c1", "第一章")])
+            reader._prefetch_next_chapter = MagicMock()
+            reader.load_current_chapter(reset_offset=True)
+            reader.render()
+            cached_count_before = len(reader._rendered_lines_cache)
+            self.assertGreater(cached_count_before, 0)
+            reader.line_offset += 1
+            reader.render()
+            self.assertGreaterEqual(len(reader._rendered_lines_cache), cached_count_before)
+
 
 if __name__ == "__main__":
     unittest.main()

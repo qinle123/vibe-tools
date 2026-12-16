@@ -55,6 +55,7 @@ KEY_ENTER = "KEY_ENTER"
 KEY_ESC = "KEY_ESC"
 KEY_BACKSPACE = "KEY_BACKSPACE"
 KEY_TAB = "KEY_TAB"
+KEY_PASTE = "KEY_PASTE"
 
 class TerminalApp:
     """底层终端驱动：负责原始模式切换、按键事件与清爽绘图"""
@@ -65,6 +66,7 @@ class TerminalApp:
         self.winch_callback: Optional[Callable[[], None]] = None
         self.winch_epoch: int = 0
         self._char_buffer = deque()
+        self._last_paste: str = ""
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._winch_pipe_r, self._winch_pipe_w = os.pipe()
         os.set_blocking(self._winch_pipe_r, False)
@@ -87,8 +89,8 @@ class TerminalApp:
         tty.setcbreak(sys.stdin.fileno())
         self._is_raw = True
 
-        # 进入备用屏幕缓冲区并隐藏光标
-        sys.stdout.write(f"{CSI}?1049h{CSI}?25l")
+        # 进入备用屏幕缓冲区、隐藏光标并启用括号粘贴模式
+        sys.stdout.write(f"{CSI}?1049h{CSI}?25l{CSI}?2004h")
         sys.stdout.flush()
 
         # 监听终端大小变化
@@ -96,8 +98,8 @@ class TerminalApp:
 
     def restore_mode(self) -> None:
         if self._is_raw and self.old_termios is not None:
-            # 显示光标并退出备用缓冲区
-            sys.stdout.write(f"{CSI}?25h{CSI}?1049l{RESET}")
+            # 关闭括号粘贴模式、显示光标并退出备用缓冲区
+            sys.stdout.write(f"{CSI}?2004l{CSI}?25h{CSI}?1049l{RESET}")
             sys.stdout.flush()
             termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.old_termios)
             self._is_raw = False
@@ -152,18 +154,61 @@ class TerminalApp:
             self._char_buffer.extend(self._decoder.decode(data))
         return self._char_buffer.popleft()
 
+    def _read_bracketed_paste(self) -> str:
+        """消费终端括号粘贴序列 \\x1b[200~ ... \\x1b[201~，超出上限时继续丢弃至结束符。"""
+        chars: list[str] = []
+        end_seq = ["\x1b", "[", "2", "0", "1", "~"]
+        tail: deque[str] = deque(maxlen=6)
+        max_chars = 65536
+        total_seen = 0
+        while True:
+            ch = self._read_char(0.2)
+            if ch is None:
+                break
+            tail.append(ch)
+            if len(chars) < max_chars:
+                chars.append(ch)
+            total_seen += 1
+            if len(tail) == 6 and list(tail) == end_seq:
+                overlap = max(0, min(6, max_chars - (total_seen - 6)))
+                if overlap:
+                    del chars[-overlap:]
+                break
+        return "".join(chars)
+
+    def _consume_osc_sequence(self) -> None:
+        """消费终端 OSC 转义序列 (\\x1b]...\\x07 或 \\x1b]...\\x1b\\\\)。"""
+        prev = ""
+        for _ in range(4096):
+            ch = self._read_char(0.05)
+            if ch is None or ch == "\x07":
+                break
+            if prev == "\x1b" and ch == "\\":
+                break
+            prev = ch
+
     def _read_escape_key(self) -> Optional[str]:
-        """完整消费 CSI/SS3；只有单独的 ESC 才触发返回。"""
-        ch2 = self._read_char(0.1)
+        """完整消费 CSI/SS3/OSC 与括号粘贴；只有单独的 ESC 才触发返回。"""
+        ch2 = self._read_char(0.04)
         if ch2 is None:
             return KEY_ESC
+        if ch2 == ']':
+            nxt = self._read_char(0.01)
+            if nxt is None:
+                self._char_buffer.appendleft(ch2)
+                return KEY_ESC
+            if nxt == '\x07':
+                return None
+            self._char_buffer.appendleft(nxt)
+            self._consume_osc_sequence()
+            return None
         if ch2 not in ('[', 'O'):
             self._char_buffer.appendleft(ch2)
             return KEY_ESC
 
         seq = ""
         for _ in range(64):
-            char = self._read_char(0.1)
+            char = self._read_char(0.05)
             if char is None:
                 return None
             if char == '\x1b':
@@ -172,11 +217,15 @@ class TerminalApp:
             seq += char
             if '@' <= char <= '~':
                 if char == '~':
+                    code = seq[:-1].split(';')[0]
+                    if code == '200':
+                        self._last_paste = self._read_bracketed_paste()
+                        return KEY_PASTE
                     return {
                         '1': KEY_HOME, '7': KEY_HOME,
                         '4': KEY_END, '8': KEY_END,
                         '5': KEY_PGUP, '6': KEY_PGDN, '3': KEY_BACKSPACE,
-                    }.get(seq[:-1].split(';')[0])
+                    }.get(code)
                 return {
                     'A': KEY_UP, 'B': KEY_DOWN,
                     'C': KEY_RIGHT, 'D': KEY_LEFT,
@@ -198,12 +247,42 @@ class TerminalApp:
             '\x01': KEY_HOME, '\x05': KEY_END,  # Ctrl+A / Ctrl+E
         }.get(char, char)
 
+    def has_pending_input(self) -> bool:
+        """检查当前是否仍有待处理的按键缓冲。"""
+        if self._char_buffer:
+            return True
+        if not sys.stdin.isatty():
+            return False
+        try:
+            ready, _, _ = select.select([sys.stdin.fileno()], [], [], 0.0)
+            return bool(ready)
+        except Exception:
+            return False
+
     def read_key(self, timeout: Optional[float] = None, *, text_input: bool = False) -> Optional[str]:
-        """导航态逐键返回；输入态可批量返回文本，控制键始终单独分发。"""
+        """导航态逐键返回；输入态可批量返回文本，非输入态忽略粘贴事件。"""
         if not sys.stdin.isatty():
             return None
 
-        key = self._read_key_event(timeout)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            key = self._read_key_event(remaining)
+            if key == KEY_PASTE:
+                pasted = self._last_paste
+                self._last_paste = ""
+                if text_input:
+                    cleaned = "".join(
+                        ch for ch in pasted.replace("\r", "").replace("\n", "")
+                        if ch.isprintable()
+                    )
+                    if cleaned:
+                        return cleaned
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
+                continue
+            break
+
         if text_input and key and len(key) == 1 and key.isprintable():
             chars = [key]
             while True:

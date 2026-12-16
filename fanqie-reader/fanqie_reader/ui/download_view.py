@@ -1,6 +1,7 @@
 from __future__ import annotations
+import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..models import Book, Chapter, SourceBook
 from ..sources import SourceManager
@@ -59,39 +60,73 @@ class DownloadView:
         elif self.cursor_pos >= self.top_offset + list_height:
             self.top_offset = self.cursor_pos - list_height + 1
 
-    def _search_sources(self) -> None:
+    def _search_sources(self) -> bool:
+        """检索可用书源，支持按 Esc/q 随时中断。返回 True 表示已完成，False 表示被用户取消。"""
         if not self.query.strip():
-            return
+            return True
         self.is_busy = True
         self.error_msg = ""
-        self.status_msg = f"正在全网书源搜索《{self.query}》..."
+        self.status_msg = f"正在全网书源搜索《{self.query}》... [Esc取消]"
         self.render()
 
+        cancel_event = threading.Event()
+        done_event = threading.Event()
+        status_lock = threading.Lock()
+        result_box: Dict[str, Any] = {"hits": [], "error": None}
+
         def _on_progress(done: int, total: int, source_name: str) -> None:
-            self.status_msg = f"正在检索书源 ({done}/{total}): {source_name}..."
-            self.render()
+            with status_lock:
+                if cancel_event.is_set():
+                    return
+                self.status_msg = f"正在检索书源 ({done}/{total}): {source_name}... [Esc取消]"
+
+        def _worker() -> None:
+            try:
+                result_box["hits"] = self.source_manager.search_all(
+                    self.query.strip(),
+                    target_title=self.book.title,
+                    target_author=self.book.author,
+                    on_progress=_on_progress,
+                    cancel_event=cancel_event,
+                )
+            except Exception as e:
+                if not cancel_event.is_set():
+                    result_box["error"] = e
+            finally:
+                done_event.set()
 
         try:
-            self.results = self.source_manager.search_all(
-                self.query.strip(),
-                target_title=self.book.title,
-                target_author=self.book.author,
-                on_progress=_on_progress,
-            )
-            self.cursor_pos = 0
-            self.top_offset = 0
-            if not self.results:
-                self.error_msg = f"未在可用书源中找到《{self.query}》，可按 [/] 修改关键词重试。"
+            threading.Thread(target=_worker, daemon=True).start()
+            if not done_event.wait(0.02):
+                while not done_event.is_set():
+                    with status_lock:
+                        self.render()
+                    key = self.term.read_key(0.06)
+                    if key in ("q", KEY_ESC):
+                        cancel_event.set()
+                        if hasattr(self.source_manager, "cancel_search"):
+                            self.source_manager.cancel_search(cancel_event)
+                        with status_lock:
+                            self.status_msg = "已取消搜索"
+                        return False
+
+            if result_box["error"] is not None:
+                self.results = []
+                self.error_msg = f"搜索书源失败: {result_box['error']}"
             else:
-                self.status_msg = f"共找到 {len(self.results)} 个书源结果（已按同名同作者优先排序）"
-        except Exception as e:
-            self.results = []
-            self.error_msg = f"搜索书源失败: {e}"
+                self.results = result_box["hits"]
+                self.cursor_pos = 0
+                self.top_offset = 0
+                if not self.results:
+                    self.error_msg = f"未在可用书源中找到《{self.query}》，可按 [/] 修改关键词重试。"
+                else:
+                    self.status_msg = f"共找到 {len(self.results)} 个书源结果（已按同名同作者优先排序）"
+            return True
         finally:
             self.is_busy = False
 
     def _download_selected(self) -> Tuple[Optional[Tuple[Book, List[Chapter]]], bool]:
-        """Download selected source. Returns (result_or_none, backgrounded)."""
+        """Download selected source. Returns (result_or_none, cancelled_by_user)."""
         if not (0 <= self.cursor_pos < len(self.results)):
             return None, False
         chosen = self.results[self.cursor_pos]
@@ -101,18 +136,21 @@ class DownloadView:
         self.is_busy = True
         self.error_msg = ""
         try:
-            while not task.done_event.wait(0.1):
+            while not task.done_event.is_set():
                 if task.status == "fetching_toc":
-                    self.status_msg = f"正在从 [{chosen.source_name}] 获取目录... (按 Esc/q 转后台静默下载)"
+                    self.status_msg = f"正在从 [{chosen.source_name}] 获取目录... (按 Esc/q 取消下载)"
                 else:
                     fail_note = f" (失败 {task.failed})" if task.failed else ""
                     self.status_msg = (
                         f"下载分章 [{chosen.source_name}] {task.done}/{task.total} ({task.percent}%){fail_note}"
-                        f" · {task.current_chapter} [Esc转后台]"
+                        f" · {task.current_chapter} [Esc取消]"
                     )
                 self.render()
-                key = self.term.read_key(0.05)
+                if task.done_event.wait(0.02):
+                    break
+                key = self.term.read_key(0.06)
                 if key in ("q", KEY_ESC):
+                    self.source_manager.cancel_download(self.book.book_id)
                     return None, True
 
             if task.status == "done":
@@ -237,7 +275,8 @@ class DownloadView:
     def run(self) -> Optional[Tuple[Book, List[Chapter]]]:
         """运行下载引导流程，下载成功返回 (Book, Chapters)，取消返回 None"""
         try:
-            self._search_sources()
+            if not self._search_sources():
+                return None
             while True:
                 self.render()
                 key = self.term.read_key(2.0, text_input=self.editing_query)
@@ -252,7 +291,8 @@ class DownloadView:
                         self.editing_query = False
                     elif key == KEY_ENTER:
                         self.editing_query = False
-                        self._search_sources()
+                        if not self._search_sources() and not self.results:
+                            return None
                     else:
                         self.query, self.query_cursor, _ = apply_line_edit(
                             self.query, self.query_cursor, key
@@ -286,12 +326,13 @@ class DownloadView:
                 elif key == "/":
                     self.editing_query = True
                 elif key == "r":
-                    self._search_sources()
+                    if not self._search_sources() and not self.results:
+                        return None
                 elif key == KEY_ENTER:
-                    res, backgrounded = self._download_selected()
+                    res, aborted = self._download_selected()
                     if res is not None:
                         return res
-                    if backgrounded:
+                    if aborted:
                         return None
         finally:
             self.term.hide_cursor()

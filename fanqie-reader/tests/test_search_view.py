@@ -123,11 +123,12 @@ class TestSearchView(unittest.TestCase):
         self.assertEqual(chosen.title, "剑来")
         self.assertTrue(self.storage.is_book_downloaded(chosen.book_id))
 
-    def test_esc_during_download_returns_to_shelf_without_cancelling_task(self):
+    def test_esc_during_download_cancels_task_and_cleans_unadded_book(self):
         from fanqie_reader.sources import DownloadTask
 
         task = DownloadTask(book_id=make_local_book_id("剑来", "烽火戏诸侯"), source_name="香书小说", status="downloading", done=3, total=10)
         self.mock_source.start_download.return_value = task
+        self.mock_source.cancel_download.side_effect = lambda _bid: task.cancel_event.set()
 
         keys = ['j', 'i', 'a', 'n', KEY_ENTER, KEY_ENTER, KEY_ESC]
         mock_term = MockTerminal(keys)
@@ -135,8 +136,58 @@ class TestSearchView(unittest.TestCase):
         chosen = view.run()
 
         self.assertIsNone(chosen)
-        self.assertFalse(task.cancel_event.is_set())
-        self.assertTrue(self.storage.is_in_shelf(task.book_id))
+        self.mock_source.cancel_download.assert_called_once_with(task.book_id)
+        self.assertTrue(task.cancel_event.is_set())
+        self.assertFalse(self.storage.is_in_shelf(task.book_id))
+
+    def test_esc_during_download_view_cancels_task_and_exits_view(self):
+        from fanqie_reader.sources import DownloadTask
+        from fanqie_reader.ui.download_view import DownloadView
+
+        book = Book("101", "剑来", "烽火戏诸侯")
+        task = DownloadTask(book_id="101", source_name="香书小说", status="downloading", done=2, total=10)
+        self.mock_source.start_download.return_value = task
+        self.mock_source.cancel_download.side_effect = lambda _bid: task.cancel_event.set()
+
+        mock_term = MockTerminal([KEY_ENTER, KEY_ESC])
+        dv = DownloadView(mock_term, self.mock_source, self.storage, book)
+        res = dv.run()
+
+        self.assertIsNone(res)
+        self.mock_source.cancel_download.assert_called_once_with("101")
+        self.assertTrue(task.cancel_event.is_set())
+
+    def test_download_view_cancel_refresh_clears_status_and_exits_when_empty(self):
+        import threading
+        from fanqie_reader.ui.download_view import DownloadView
+
+        book = Book("101", "剑来", "烽火戏诸侯")
+        calls = {"n": 0}
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fake_search_all(*_args, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return []
+            entered.set()
+            release.wait(timeout=1.0)
+            return []
+
+        self.mock_source.search_all.side_effect = fake_search_all
+
+        class ThreadedTerm(MockTerminal):
+            def read_key(self, timeout=None, *, text_input=False):
+                if self.keys:
+                    return self.keys.pop(0)
+                return None
+
+        # 首次空结果 -> 按 r 刷新并在检索中被 Esc 取消 -> 应退出 DownloadView 且 status_msg 不残留检索中
+        dv = DownloadView(ThreadedTerm(["r", KEY_ESC]), self.mock_source, self.storage, book)
+        res = dv.run()
+        release.set()
+        self.assertIsNone(res)
+        self.assertEqual(dv.status_msg, "已取消搜索")
 
     def test_all_views_fit_narrow_terminal_without_wrapping_or_stale_rows(self):
         import re

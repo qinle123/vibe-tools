@@ -9,7 +9,7 @@ from ..storage import StorageManager
 from ..api import FanqieAPI
 from ..auth import AuthManager
 from ..sources import SourceManager, SourceBook
-from ..sync import sync_bookshelf, upload_item_progress
+from ..sync import sync_bookshelf
 from ..text_engine import (
     str_visual_width, truncate_to_width, pad_to_width,
     apply_line_edit, slice_input_window,
@@ -322,7 +322,6 @@ class ShelfView:
             parts = [
                 f"新增 {res.new_books} 本",
                 f"对齐 {res.downloaded_progress} 本",
-                f"上传 {res.uploaded_progress} 本",
             ]
             if res.merged_books:
                 parts.append(f"合并 {res.merged_books} 本")
@@ -355,20 +354,11 @@ class ShelfView:
             if text_item:
                 item = text_item
 
-        # 本地尚未下载时，先检查是否已有后台静默下载任务，否则引导搜索下载
+        # 本地尚未下载时引导搜索下载
         if not self.storage.is_book_downloaded(item.book.book_id):
-            dl_task = self.source_manager.get_download_task(item.book.book_id)
-            if dl_task and dl_task.is_active:
-                self.show_toast(
-                    f"《{item.book.title}》正在后台下载 ({dl_task.done}/{dl_task.total})，请稍候..."
-                )
-                return
             downloaded = self._switch_book_source(item.book, is_switch_source=False)
             if not downloaded:
-                if (t := self.source_manager.get_download_task(item.book.book_id)) and t.is_active:
-                    self.show_toast(f"《{item.book.title}》已转入后台静默下载")
-                else:
-                    self.show_toast("已取消下载")
+                self.show_toast("已取消下载")
                 return
             _, chapters = downloaded
             item = self.storage.get_shelf_item(item.book.book_id) or item
@@ -386,26 +376,9 @@ class ShelfView:
             on_switch_source=lambda b: self._switch_book_source(b, is_switch_source=True),
         )
         reader.run()
-        self._upload_progress_async(item.book.book_id)
         self.cursor_pos = 0
         self.top_offset = 0
         self.reload_shelf()
-
-    def _upload_progress_async(self, book_id: str) -> None:
-        """Upload reading progress in background for cloud shelf books only."""
-        if not self.auth.is_logged_in():
-            return
-        latest_item = self.storage.get_shelf_item(book_id)
-        if not latest_item or not latest_item.is_cloud_book():
-            return
-        cookie_header = self.auth.get_cookie_header()
-        if not cookie_header:
-            return
-        threading.Thread(
-            target=upload_item_progress,
-            args=(self.api, cookie_header, latest_item),
-            daemon=True,
-        ).start()
 
     def _link_selected_book(self, item: ShelfItem) -> None:
         """Manually merge a local book with a Fanqie cloud shelf book (even with different titles)."""
@@ -430,7 +403,6 @@ class ShelfView:
         cloud_item = chosen if pick_cloud else item
         merged = self.storage.merge_books(local_item.book.book_id, cloud_item.book.book_id)
         if merged:
-            self._upload_progress_async(cloud_item.book.book_id)
             self.cursor_pos = 0
             self.top_offset = 0
             self.reload_shelf()
@@ -438,7 +410,8 @@ class ShelfView:
 
     def _idle_timeout(self) -> float:
         timeout = 2.0
-        if any(t.is_active for t in getattr(self.source_manager, "_downloads", {}).values()):
+        has_active = getattr(self.source_manager, "has_active_downloads", None)
+        if callable(has_active) and has_active():
             timeout = 0.5
         if self.toast_msg and time.time() < self.toast_time:
             timeout = min(timeout, max(0.05, self.toast_time - time.time()))
@@ -541,8 +514,12 @@ class ShelfView:
                         break
 
                     elif key == KEY_ESC:
-                        # 忽略未绑定操作的 ESC，防止误触闪退
-                        pass
+                        # 若存在活跃下载则打断，普通态绝不误触退出
+                        has_active = getattr(self.source_manager, "has_active_downloads", None)
+                        if callable(has_active) and has_active():
+                            self.source_manager.cancel_all_downloads()
+                            self.show_toast("已取消下载")
+                            self.reload_shelf()
 
                     # Vim 键位上下选择
                     elif key == 'k':
@@ -578,8 +555,6 @@ class ShelfView:
                             shelf_item = self.storage.get_shelf_item(new_book.book_id)
                             if shelf_item:
                                 self._open_book_reader(shelf_item)
-                        elif any(t.is_active for t in getattr(self.source_manager, "_downloads", {}).values()):
-                            self.show_toast("已转入后台静默下载，可在书架查看进度")
 
                     # 按 c：换源 / 重新下载选中书籍
                     elif key == 'c':
@@ -635,20 +610,40 @@ class ShelfView:
                         if display_items and 0 <= self.cursor_pos < len(display_items):
                             item = display_items[self.cursor_pos]
                             if item.book.source_name and item.book.source_url:
-                                self.show_toast(f"正在从 [{item.book.source_name}] 更新《{item.book.title}》...")
-                                self.render()
-                                try:
-                                    sb = SourceBook(
-                                        source_name=item.book.source_name,
-                                        source_base_url="",
-                                        book_url=item.book.source_url,
-                                        title=item.book.title,
-                                        author=item.book.author,
-                                    )
-                                    chapters = self.source_manager.download_book(sb, self.storage, item.book)
-                                    self.show_toast(f"更新成功，当前全书共 {len(chapters)} 章")
-                                except Exception as e:
-                                    self.show_toast(f"更新失败: {e}")
+                                sb = SourceBook(
+                                    source_name=item.book.source_name,
+                                    source_base_url="",
+                                    book_url=item.book.source_url,
+                                    title=item.book.title,
+                                    author=item.book.author,
+                                )
+                                task = self.source_manager.start_download(sb, self.storage, item.book)
+                                cancelled = False
+                                while not task.done_event.is_set():
+                                    if task.status == "fetching_toc":
+                                        self.show_toast(
+                                            f"正在从 [{item.book.source_name}] 获取《{item.book.title}》目录... [Esc取消]",
+                                            duration=5.0,
+                                        )
+                                    else:
+                                        self.show_toast(
+                                            f"正在更新《{item.book.title}》 {task.done}/{task.total} ({task.percent}%) [Esc取消]",
+                                            duration=5.0,
+                                        )
+                                    self.render()
+                                    if task.done_event.wait(0.02):
+                                        break
+                                    k = self.term.read_key(0.06)
+                                    if k in (KEY_ESC, "q"):
+                                        self.source_manager.cancel_download(item.book.book_id)
+                                        cancelled = True
+                                        break
+                                if cancelled:
+                                    self.show_toast("已取消更新")
+                                elif task.status == "done":
+                                    self.show_toast(f"更新成功，当前全书共 {len(task.chapters)} 章")
+                                elif task.status == "error":
+                                    self.show_toast(f"更新失败: {task.error}")
                                 self.reload_shelf()
                             else:
                                 res = self._switch_book_source(item.book, is_switch_source=False)

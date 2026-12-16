@@ -173,6 +173,83 @@ class TestSourcesEngine(unittest.TestCase):
         self.assertEqual(final_url, "https://ixdzs8.com/read/479043/")
         mock_curl.assert_called_once()
 
+    def test_cancel_download_terminates_active_curl_process(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = StorageManager(tmp)
+            book = Book("b_curl", "Curl测试", author="作者")
+            sb = SourceBook("爱下电子书", "https://ixdzs8.com/", "https://ixdzs8.com/read/1/", "Curl测试", "作者")
+            mgr = SourceManager()
+
+            started = threading.Event()
+            terminated = threading.Event()
+
+            class FakePopen:
+                def __init__(self, *_args, **_kwargs):
+                    self.returncode = 0
+                    started.set()
+
+                def terminate(self):
+                    terminated.set()
+
+                def kill(self):
+                    terminated.set()
+
+                def communicate(self, timeout=None):
+                    terminated.wait(timeout=2.0)
+                    return b"", b"terminated"
+
+            with patch("shutil.which", return_value="/usr/bin/curl"), patch(
+                "subprocess.Popen", side_effect=FakePopen
+            ):
+                task = mgr.start_download(sb, storage, book)
+                self.assertTrue(started.wait(timeout=1.0))
+                mgr.cancel_download("b_curl")
+                self.assertTrue(terminated.is_set())
+                self.assertTrue(task.done_event.wait(timeout=1.0))
+                self.assertEqual(task.status, "cancelled")
+
+    def test_search_all_returns_empty_when_cancelled(self):
+        import threading
+
+        mgr = SourceManager()
+        ev = threading.Event()
+        ev.set()
+        hits = mgr.search_all("剑来", cancel_event=ev)
+        self.assertEqual(hits, [])
+
+    def test_cancel_all_marks_inactive_and_prevents_stale_shelf_write(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = StorageManager(tmp)
+            book = Book("b_race", "竞态测试书", author="作者")
+            sb = SourceBook("香书小说", "http://www.ibiqugu.net/", "http://www.ibiqugu.net/9/", "竞态测试书", "作者")
+            mgr = SourceManager()
+            toc_entered = threading.Event()
+            release_toc = threading.Event()
+            fake_chapters = [
+                type("Ch", (), {"item_id": "ch_00000", "title": "第一章", "index": 0, "source_url": "http://u/0", "to_dict": lambda self: {"item_id": "ch_00000", "title": "第一章", "volume_name": "", "index": 0, "source_url": "http://u/0"}})()
+            ]
+
+            def slow_toc(_rule, _url):
+                toc_entered.set()
+                release_toc.wait(timeout=2.0)
+                return fake_chapters
+
+            with patch.object(mgr, "fetch_toc", side_effect=slow_toc):
+                task = mgr.start_download(sb, storage, book)
+                self.assertTrue(toc_entered.wait(timeout=1.0))
+                mgr.cancel_all_downloads()
+                self.assertFalse(task.is_active)
+                self.assertFalse(mgr.has_active_downloads())
+                self.assertEqual(task.status, "cancelled")
+                release_toc.set()
+                self.assertTrue(task.done_event.wait(timeout=1.0))
+                self.assertFalse(storage.is_in_shelf("b_race"))
+
 
 if __name__ == "__main__":
     unittest.main()

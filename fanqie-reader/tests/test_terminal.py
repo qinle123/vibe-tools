@@ -33,6 +33,57 @@ class TestTerminal(unittest.TestCase):
     def test_navigation_mode_preserves_repeated_vim_keys(self):
         self.assertEqual(self._read_keys(b"jkl", 3), ["j", "k", "l"])
 
+    def test_navigation_mode_ignores_bracketed_paste_events(self):
+        self.assertEqual(
+            self._read_keys(b"\x1b[200~qcra\nhello\x1b[201~j", 1, text_input=False),
+            ["j"],
+        )
+
+    def test_oversized_bracketed_paste_drains_until_end_marker(self):
+        import threading
+
+        master, slave = pty.openpty()
+        try:
+            tty.setcbreak(slave)
+            payload = b"\x1b[200~" + (b"q" * 70000) + b"\x1b[201~j"
+
+            def _writer():
+                for i in range(0, len(payload), 1024):
+                    os.write(master, payload[i:i + 1024])
+
+            writer_t = threading.Thread(target=_writer, daemon=True)
+            writer_t.start()
+            with os.fdopen(slave, "r", encoding="utf-8") as stdin:
+                with patch.object(sys, "stdin", stdin):
+                    term = TerminalApp()
+                    key = term.read_key(2.0, text_input=False)
+            writer_t.join(timeout=2.0)
+            self.assertEqual(key, "j")
+        finally:
+            os.close(master)
+
+    def test_text_input_mode_accepts_sanitized_bracketed_paste(self):
+        self.assertEqual(
+            self._read_keys("\x1b[200~剑来\r\n\x1b[201~".encode("utf-8"), 1, text_input=True),
+            ["剑来"],
+        )
+
+    def test_enter_and_restore_raw_mode_toggle_bracketed_paste(self):
+        import io
+        master, slave = pty.openpty()
+        try:
+            with os.fdopen(slave, "r", encoding="utf-8") as stdin:
+                stdout = io.StringIO()
+                with patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", stdout), patch("signal.signal"):
+                    term = TerminalApp()
+                    term.enter_raw_mode()
+                    term.restore_mode()
+                output = stdout.getvalue()
+                self.assertIn("\033[?2004h", output)
+                self.assertIn("\033[?2004l", output)
+        finally:
+            os.close(master)
+
     def test_sigwinch_wakes_read_key_immediately(self):
         import signal
         import threading

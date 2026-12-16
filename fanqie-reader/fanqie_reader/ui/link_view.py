@@ -118,7 +118,7 @@ class LinkBookView:
         try:
             while True:
                 self.render()
-                key = self.term.read_key(timeout=0.5)
+                key = self.term.read_key(timeout=0.5, text_input=True)
                 if not key:
                     continue
                 items = self._filtered()

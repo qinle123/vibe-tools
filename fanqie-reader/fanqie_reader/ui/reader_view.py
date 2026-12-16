@@ -1,7 +1,7 @@
 from __future__ import annotations
-import time
 import threading
-from typing import Callable, List, Optional, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..models import Book, Chapter
 from ..storage import StorageManager
@@ -59,6 +59,9 @@ class ReaderView:
         self._last_frame = None
         self._last_frame_size = None
         self._last_render_state = None
+        self._layout_version: int = 0
+        self._rendered_lines_cache: Dict[int, str] = {}
+        self._rendered_cache_key: Optional[Tuple[int, int, int]] = None
         self._last_winch_epoch: int = getattr(term, "winch_epoch", 0)
         self.loading: bool = False
         self.toast_message: str = ""
@@ -71,6 +74,8 @@ class ReaderView:
 
         # 后台预加载线程
         self.prefetch_thread: Optional[threading.Thread] = None
+        self._prefetch_lock = threading.Lock()
+        self._prefetching_ids: Set[str] = set()
 
     def show_toast(self, msg: str, duration: float = 2.0) -> None:
         self.toast_message = msg
@@ -94,6 +99,8 @@ class ReaderView:
             ]
         else:
             self.formatted_lines = self.layout_engine.layout_chapter(title, content)
+        self._layout_version += 1
+        self._rendered_lines_cache.clear()
         if preserve_position:
             consumed = 0
             for index, line in enumerate(self.formatted_lines):
@@ -129,22 +136,37 @@ class ReaderView:
         raise RuntimeError("本章尚未下载到本地，请按 [c] 换源或重新下载本书。")
 
     def _prefetch_next_chapter(self) -> None:
-        """后台异步预加载下一章"""
+        """后台异步预加载下一章（已缓存或正在预加载时跳过，避免重复线程与 IO）"""
         next_idx = self.chapter_index + 1
-        if 0 <= next_idx < len(self.chapters):
-            def _worker():
-                try:
-                    self._fetch_chapter_content(next_idx)
-                except Exception:
-                    pass
-            self.prefetch_thread = threading.Thread(target=_worker, daemon=True)
-            self.prefetch_thread.start()
+        if not (0 <= next_idx < len(self.chapters)):
+            return
+        next_ch = self.chapters[next_idx]
+        if self.storage.has_chapter_cache(self.book.book_id, next_ch.item_id):
+            return
+        with self._prefetch_lock:
+            if next_ch.item_id in self._prefetching_ids:
+                return
+            self._prefetching_ids.add(next_ch.item_id)
+
+        def _worker():
+            try:
+                self._fetch_chapter_content(next_idx)
+            except Exception:
+                pass
+            finally:
+                with self._prefetch_lock:
+                    self._prefetching_ids.discard(next_ch.item_id)
+
+        self.prefetch_thread = threading.Thread(target=_worker, daemon=True)
+        self.prefetch_thread.start()
 
     def load_current_chapter(self, reset_offset: bool = False, to_end: bool = False) -> None:
         """载入当前章节并进行中文智能折行排版"""
         if not self.chapters:
             self._layout_source = None
             self.formatted_lines = ["当前书籍无可用章节。"]
+            self._layout_version += 1
+            self._rendered_lines_cache.clear()
             return
 
         self.loading = True
@@ -204,12 +226,8 @@ class ReaderView:
         )
 
     def _mark_progress_dirty(self) -> None:
-        """滚动时节流保存进度，避免连续翻行频繁重写 bookshelf.json。"""
-        now = time.monotonic()
-        if now - self._last_save_time >= 1.0:
-            self.save_current_progress()
-        else:
-            self._progress_dirty = True
+        """标记阅读进度待保存，延后到空闲停顿时写盘，避免连续翻行卡顿。"""
+        self._progress_dirty = True
 
     def _flush_progress_if_dirty(self) -> None:
         if self._progress_dirty:
@@ -282,7 +300,7 @@ class ReaderView:
             self.book.source_name,
             self.current_title,
             len(self.formatted_lines),
-            id(self.formatted_lines),
+            self._layout_version,
             id(self._layout_source),
         )
         if self._last_frame is not None and self._last_render_state == render_state:
@@ -298,6 +316,11 @@ class ReaderView:
             )
             frame.append((top_bar, BG_SOFT + FG_WHITE))
 
+        cache_key = (cols, self.layout_engine.content_width, self._layout_version)
+        if self._rendered_cache_key != cache_key:
+            self._rendered_lines_cache.clear()
+            self._rendered_cache_key = cache_key
+
         for index in range(content_rows):
             line_index = self.line_offset + index
             text, style = "", ""
@@ -306,11 +329,17 @@ class ReaderView:
                     text = truncate_to_width("正在获取正文并解密排版中...", safe_width)
                     text = " " * max(0, (safe_width - str_visual_width(text)) // 2) + text
                     style = FG_YELLOW
+                    text = truncate_to_width(sanitize_terminal_text(text), safe_width)
             elif line_index < len(self.formatted_lines):
-                text = self.layout_engine.pad_line_to_center(self.formatted_lines[line_index], cols)
+                cached_line = self._rendered_lines_cache.get(line_index)
+                if cached_line is None:
+                    centered = self.layout_engine.pad_line_to_center(self.formatted_lines[line_index], cols)
+                    cached_line = truncate_to_width(sanitize_terminal_text(centered), safe_width)
+                    self._rendered_lines_cache[line_index] = cached_line
+                text = cached_line
                 if line_index == self.highlight_line:
                     style = BG_YELLOW + FG_BLACK
-            frame.append((truncate_to_width(sanitize_terminal_text(text), safe_width), style))
+            frame.append((text, style))
 
         if rows > 1 and show_bottom:
             if active_toast:
@@ -400,7 +429,7 @@ class ReaderView:
         if self.highlight_line is not None:
             timeout = min(timeout, max(0.05, self.highlight_until - time.monotonic()))
         if self._progress_dirty:
-            timeout = min(timeout, max(0.05, 1.0 - (time.monotonic() - self._last_save_time)))
+            timeout = min(timeout, 0.8)
         return timeout
 
     def run(self) -> None:
@@ -414,6 +443,12 @@ class ReaderView:
                 if not key:
                     self._flush_progress_if_dirty()
                     continue
+                if (
+                    self._progress_dirty
+                    and time.monotonic() - self._last_save_time >= 5.0
+                    and not getattr(self.term, "has_pending_input", lambda: False)()
+                ):
+                    self._flush_progress_if_dirty()
 
                 cols, rows = self.term.get_size()
                 reserved_rows = 0 if self.zen_mode else (2 if rows > 1 else 1)
@@ -522,6 +557,8 @@ class ReaderView:
 
                 # 重新加载
                 elif key == 'r':
+                    if not self.chapters:
+                        continue
                     self.show_toast("重新加载当前章...")
                     cur_ch = self.chapters[self.chapter_index]
                     cache_file = self.storage.cache_dir / self.book.book_id / f"{cur_ch.item_id}.txt"

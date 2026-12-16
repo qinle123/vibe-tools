@@ -15,7 +15,7 @@ from .ui.reader_view import ReaderView
 from .ui.login_view import LoginView
 from .ui.download_view import DownloadView
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 def headless_sync(api: FanqieAPI, storage: StorageManager, auth: AuthManager) -> None:
     """非交互式命令行书架与进度云端同步（并发极速拉取）"""
@@ -37,7 +37,6 @@ def headless_sync(api: FanqieAPI, storage: StorageManager, auth: AuthManager) ->
         parts = [
             f"新增 {res.new_books} 本云端藏书",
             f"对齐 {res.downloaded_progress} 本手机进度",
-            f"上传 {res.uploaded_progress} 本本地进度",
         ]
         if res.merged_books:
             parts.append(f"合并 {res.merged_books} 本同名本地书")

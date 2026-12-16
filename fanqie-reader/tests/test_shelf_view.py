@@ -188,5 +188,21 @@ class TestShelfView(unittest.TestCase):
         self.assertIn(f"{FG_CYAN}[番茄]{RESET}", rendered)
         self.assertIn(f"{FG_YELLOW}[本地]{RESET}", rendered)
 
+    def test_reader_exit_does_not_upload_progress_to_cloud(self):
+        book = Book("cloud_101", "云端书", chapter_total=2)
+        self.storage.add_to_shelf(book, in_cloud_shelf=True)
+        self.storage.save_chapters_meta("cloud_101", [Chapter("c1", "第一章", index=0)])
+        self.storage.save_chapter_cache("cloud_101", "c1", "第一章", "本地正文")
+        item = self.storage.get_shelf_item("cloud_101")
+        self.mock_auth.is_logged_in.return_value = True
+        self.mock_auth.get_cookie_header.return_value = "session=test"
+        shelf = ShelfView(MockTerminal([]), self.mock_api, self.storage, self.mock_auth)
+
+        with patch("fanqie_reader.ui.shelf_view.ReaderView") as reader_cls:
+            reader_cls.return_value.run.return_value = None
+            shelf._open_book_reader(item)
+
+        self.mock_api.update_cloud_progress.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

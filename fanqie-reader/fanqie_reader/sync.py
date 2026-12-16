@@ -109,7 +109,7 @@ def sync_bookshelf(
     cookie_header: str,
     on_fetch_progress: Optional[Callable[[int, int], None]] = None,
 ) -> SyncResult:
-    """Sync cloud bookshelf metadata and bidirectional reading progress."""
+    """Sync cloud bookshelf metadata and pull newer cloud reading progress."""
     result = SyncResult()
     cloud_books = api.get_cloud_bookshelf(cookie_header)
     cloud_progress = api.get_cloud_progress(cookie_header)
@@ -161,24 +161,10 @@ def sync_bookshelf(
 
     result.merged_books = _auto_merge_matching_books(storage, cloud_ids_set)
 
-    # Align progress: download newer cloud progress; upload newer local progress for cloud shelf books only.
+    # Align progress: pull newer cloud progress only (local progress is never uploaded).
     latest_items = {it.book.book_id: it for it in storage.load_shelf()}
     for b_id, item in latest_items.items():
         p_info = pos_map.get(b_id)
-        in_remote_shelf = b_id in cloud_ids_set
-
-        if in_remote_shelf:
-            c_time = float(p_info.get("read_timestamp", 0) or 0) if p_info else 0.0
-            c_item_id = str(p_info.get("item_id", "")) if p_info else ""
-            if (
-                item.last_read_time > c_time
-                and item.last_read_time > 0
-                and (item.last_chapter_id or item.last_chapter_index > 0 or item.last_chapter_title)
-            ):
-                if upload_item_progress(api, cookie_header, item):
-                    result.uploaded_progress += 1
-                continue
-
         if not p_info:
             continue
 
@@ -187,6 +173,8 @@ def sync_bookshelf(
             continue
         c_index = int(p_info.get("index", 0) or 0)
         c_time = float(p_info.get("read_timestamp", 0) or 0)
+        if b_id in cloud_ids_set and item.last_read_time > c_time and item.last_read_time > 0:
+            continue
 
         chapters = storage.get_chapters_meta(b_id)
         if chapters:

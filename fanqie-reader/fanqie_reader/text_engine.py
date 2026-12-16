@@ -42,28 +42,44 @@ def sanitize_terminal_text(text: str) -> str:
 
 def truncate_to_width(s: str, max_width: int, ellipsis: str = "") -> str:
     """根据真实终端列宽截断字符串，确保总宽度严格 <= max_width，绝不造成终端换行错位"""
-    if max_width <= 0:
+    if max_width <= 0 or not s:
         return ""
-    total_w = str_visual_width(s)
-    if total_w <= max_width:
-        return s
-    
-    el_w = str_visual_width(ellipsis)
+    if s.isascii() and s.isprintable():
+        if len(s) <= max_width:
+            return s
+        if not ellipsis:
+            return s[:max_width]
+        el_w = str_visual_width(ellipsis)
+        target_w = max(0, max_width - el_w)
+        return s[:target_w] + (ellipsis if target_w > 0 else "")
+
+    el_w = str_visual_width(ellipsis) if ellipsis else 0
     target_w = max(0, max_width - el_w) if ellipsis else max_width
     cur_w = 0
-    res = []
+    cut_chars = []
+    cut_w = 0
+    cut_done = False
     for c in s:
         w = char_width(c)
-        if cur_w + w > target_w:
-            break
-        res.append(c)
+        if cur_w + w > max_width:
+            return "".join(cut_chars) + (ellipsis if cut_w > 0 else "")
         cur_w += w
-    return "".join(res) + (ellipsis if cur_w > 0 else "")
+        if not cut_done:
+            if cut_w + w <= target_w:
+                cut_chars.append(c)
+                cut_w += w
+            else:
+                cut_done = True
+    return s
 
 def pad_to_width(s: str, target_width: int, fillchar: str = " ", align: str = "left") -> str:
     """按照终端真实列宽对齐并填充字符串"""
+    if target_width <= 0:
+        return ""
     cur_w = str_visual_width(s)
-    if cur_w >= target_width:
+    if cur_w == target_width:
+        return s
+    if cur_w > target_width:
         return truncate_to_width(s, target_width)
     pad = fillchar * (target_width - cur_w)
     if align == "right":

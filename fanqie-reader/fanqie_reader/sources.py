@@ -182,10 +182,12 @@ class DownloadTask:
     chapters: List[Chapter] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     done_event: threading.Event = field(default_factory=threading.Event)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+    _persist_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     @property
     def is_active(self) -> bool:
-        return self.status in ("fetching_toc", "downloading")
+        return self.status in ("fetching_toc", "downloading") and not self.cancel_event.is_set()
 
     @property
     def percent(self) -> int:
@@ -209,6 +211,14 @@ class SourceManager:
         self.rules: List[Dict[str, Any]] = self._load_rules(rules_path, user_rules_path)
         self._downloads: Dict[str, DownloadTask] = {}
         self._downloads_lock = threading.Lock()
+        self._procs_lock = threading.Lock()
+        self._active_procs: Dict[int, List[subprocess.Popen]] = {}
+        self._thread_cancel = threading.local()
+
+    def _current_cancel_event(self, cancel_event: Optional[threading.Event] = None) -> Optional[threading.Event]:
+        if cancel_event is not None:
+            return cancel_event
+        return getattr(self._thread_cancel, "event", None)
 
     @staticmethod
     def _load_rules(
@@ -252,6 +262,47 @@ class SourceManager:
     def _use_curl(rule: Dict[str, Any]) -> bool:
         return str(rule.get("httpClient", "") or "").lower() == "curl"
 
+    def _register_proc(self, cancel_event: Optional[threading.Event], proc: subprocess.Popen) -> None:
+        if cancel_event is None:
+            return
+        key = id(cancel_event)
+        with self._procs_lock:
+            self._active_procs.setdefault(key, []).append(proc)
+
+    def _unregister_proc(self, cancel_event: Optional[threading.Event], proc: subprocess.Popen) -> None:
+        if cancel_event is None:
+            return
+        key = id(cancel_event)
+        with self._procs_lock:
+            procs = self._active_procs.get(key)
+            if procs:
+                try:
+                    procs.remove(proc)
+                except ValueError:
+                    pass
+                if not procs:
+                    self._active_procs.pop(key, None)
+
+    def _kill_procs(self, cancel_event: Optional[threading.Event]) -> None:
+        if cancel_event is None:
+            return
+        key = id(cancel_event)
+        with self._procs_lock:
+            procs = list(self._active_procs.get(key, ()))
+        for proc in procs:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _wait_retry(delay: float, cancel_event: Optional[threading.Event]) -> bool:
+        """Sleep before retry; returns True if cancelled."""
+        if cancel_event is not None:
+            return cancel_event.wait(delay)
+        time.sleep(delay)
+        return False
+
     def _curl_request(
         self,
         url: str,
@@ -260,6 +311,8 @@ class SourceManager:
         referer: str = "",
         cookies: str = "",
         timeout: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        retries: Optional[int] = None,
     ) -> Tuple[str, str]:
         """Perform HTTP request via system curl (supports HTTP/2 & browser-like TLS)."""
         curl_bin = shutil.which("curl")
@@ -267,6 +320,7 @@ class SourceManager:
             raise RuntimeError("系统未找到 curl 命令")
 
         req_timeout = timeout or self.timeout
+        max_attempts = retries if retries is not None else self.retries
         cmd: List[str] = [
             curl_bin,
             "-sS",
@@ -291,13 +345,38 @@ class SourceManager:
         cmd.append(url)
 
         last_err: Optional[Exception] = None
-        for attempt in range(self.retries):
+        for attempt in range(max_attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消请求")
             try:
-                proc = subprocess.run(cmd, capture_output=True, timeout=req_timeout + 5)
-                if proc.returncode != 0:
-                    err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(err_msg or f"curl exit {proc.returncode}")
-                raw = proc.stdout
+                if cancel_event is None:
+                    proc = subprocess.run(cmd, capture_output=True, timeout=req_timeout + 5)
+                    returncode = proc.returncode
+                    raw = proc.stdout
+                    stderr_bytes = proc.stderr
+                else:
+                    popen = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self._register_proc(cancel_event, popen)
+                    try:
+                        if cancel_event.is_set():
+                            try:
+                                popen.terminate()
+                            except OSError:
+                                pass
+                        raw, stderr_bytes = popen.communicate(timeout=req_timeout + 5)
+                        returncode = popen.returncode
+                    except subprocess.TimeoutExpired:
+                        popen.kill()
+                        popen.communicate()
+                        raise
+                    finally:
+                        self._unregister_proc(cancel_event, popen)
+                    if cancel_event.is_set():
+                        raise RuntimeError("已取消请求")
+
+                if returncode != 0:
+                    err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(err_msg or f"curl exit {returncode}")
                 sep_idx = raw.rfind(b"\n")
                 if sep_idx == -1:
                     raise RuntimeError("curl 输出格式异常")
@@ -310,7 +389,10 @@ class SourceManager:
                 return _decode_html(body_bytes), (final_url or url)
             except Exception as e:
                 last_err = e
-                time.sleep(0.3 * (attempt + 1))
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("已取消请求")
+                if attempt + 1 < max_attempts and self._wait_retry(0.3 * (attempt + 1), cancel_event):
+                    raise RuntimeError("已取消请求")
         raise RuntimeError(f"curl请求失败 ({url}): {last_err}")
 
     def _http_get(
@@ -320,11 +402,19 @@ class SourceManager:
         cookies: str = "",
         timeout: Optional[int] = None,
         use_curl: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+        retries: Optional[int] = None,
     ) -> Tuple[str, str]:
         """Perform HTTP GET and return (decoded_html, final_url)."""
         if use_curl:
             return self._curl_request(
-                url, method="GET", referer=referer, cookies=cookies, timeout=timeout
+                url,
+                method="GET",
+                referer=referer,
+                cookies=cookies,
+                timeout=timeout,
+                cancel_event=cancel_event,
+                retries=retries,
             )
 
         headers = dict(DEFAULT_HEADERS)
@@ -334,8 +424,11 @@ class SourceManager:
             headers["Cookie"] = cookies
 
         req_timeout = timeout or self.timeout
+        max_attempts = retries if retries is not None else self.retries
         last_err: Optional[Exception] = None
-        for attempt in range(self.retries):
+        for attempt in range(max_attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消请求")
             try:
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=req_timeout) as resp:
@@ -345,13 +438,21 @@ class SourceManager:
             except urllib.error.HTTPError as e:
                 if e.code == 403 and shutil.which("curl"):
                     return self._curl_request(
-                        url, method="GET", referer=referer, cookies=cookies, timeout=timeout
+                        url,
+                        method="GET",
+                        referer=referer,
+                        cookies=cookies,
+                        timeout=timeout,
+                        cancel_event=cancel_event,
+                        retries=retries,
                     )
                 last_err = e
-                time.sleep(0.3 * (attempt + 1))
+                if attempt + 1 < max_attempts and self._wait_retry(0.3 * (attempt + 1), cancel_event):
+                    raise RuntimeError("已取消请求")
             except Exception as e:
                 last_err = e
-                time.sleep(0.3 * (attempt + 1))
+                if attempt + 1 < max_attempts and self._wait_retry(0.3 * (attempt + 1), cancel_event):
+                    raise RuntimeError("已取消请求")
         raise RuntimeError(f"请求失败 ({url}): {last_err}")
 
     def _http_post(
@@ -362,6 +463,8 @@ class SourceManager:
         cookies: str = "",
         timeout: Optional[int] = None,
         use_curl: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+        retries: Optional[int] = None,
     ) -> Tuple[str, str]:
         """Perform HTTP POST and return (decoded_html, final_url)."""
         if use_curl:
@@ -372,6 +475,8 @@ class SourceManager:
                 referer=referer,
                 cookies=cookies,
                 timeout=timeout,
+                cancel_event=cancel_event,
+                retries=retries,
             )
 
         headers = dict(DEFAULT_HEADERS)
@@ -383,8 +488,11 @@ class SourceManager:
 
         encoded = urllib.parse.urlencode(form_data).encode("utf-8")
         req_timeout = timeout or self.timeout
+        max_attempts = retries if retries is not None else self.retries
         last_err: Optional[Exception] = None
-        for attempt in range(self.retries):
+        for attempt in range(max_attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("已取消请求")
             try:
                 req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
                 with urllib.request.urlopen(req, timeout=req_timeout) as resp:
@@ -400,20 +508,32 @@ class SourceManager:
                         referer=referer,
                         cookies=cookies,
                         timeout=timeout,
+                        cancel_event=cancel_event,
+                        retries=retries,
                     )
                 last_err = e
-                time.sleep(0.3 * (attempt + 1))
+                if attempt + 1 < max_attempts and self._wait_retry(0.3 * (attempt + 1), cancel_event):
+                    raise RuntimeError("已取消请求")
             except Exception as e:
                 last_err = e
-                time.sleep(0.3 * (attempt + 1))
+                if attempt + 1 < max_attempts and self._wait_retry(0.3 * (attempt + 1), cancel_event):
+                    raise RuntimeError("已取消请求")
         raise RuntimeError(f"POST请求失败 ({url}): {last_err}")
 
     # ------------------ 搜索 ------------------
 
-    def search_source(self, rule: Dict[str, Any], keyword: str) -> List[SourceBook]:
+    def search_source(
+        self,
+        rule: Dict[str, Any],
+        keyword: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> List[SourceBook]:
         """Search a single so-novel source rule."""
+        cancel_event = self._current_cancel_event(cancel_event)
         search_cfg = rule.get("search")
         if not search_cfg or not keyword.strip():
+            return []
+        if cancel_event is not None and cancel_event.is_set():
             return []
 
         base_url = rule.get("url", "")
@@ -421,20 +541,33 @@ class SourceManager:
         search_url = str(search_cfg.get("url", ""))
         cookies = str(search_cfg.get("cookies", "") or "")
         timeout = int(search_cfg.get("timeout", self.timeout) or self.timeout)
-        timeout = min(timeout, 15)
+        timeout = min(timeout, 8)
         use_curl = self._use_curl(rule)
 
         if method == "post":
             data_tpl = str(search_cfg.get("data", "{searchkey: %s}"))
             form = _parse_post_data(data_tpl, keyword.strip())
             html, final_url = self._http_post(
-                search_url, form, referer=base_url, cookies=cookies, timeout=timeout, use_curl=use_curl
+                search_url,
+                form,
+                referer=base_url,
+                cookies=cookies,
+                timeout=timeout,
+                use_curl=use_curl,
+                cancel_event=cancel_event,
+                retries=1,
             )
         else:
             q_enc = urllib.parse.quote(keyword.strip())
             target_url = search_url.replace("%s", q_enc)
             html, final_url = self._http_get(
-                target_url, referer=base_url, cookies=cookies, timeout=timeout, use_curl=use_curl
+                target_url,
+                referer=base_url,
+                cookies=cookies,
+                timeout=timeout,
+                use_curl=use_curl,
+                cancel_event=cancel_event,
+                retries=1,
             )
 
         soup = BeautifulSoup(html, "html.parser")
@@ -478,8 +611,9 @@ class SourceManager:
         keyword: str,
         target_title: str = "",
         target_author: str = "",
-        max_workers: int = 8,
+        max_workers: int = 12,
         on_progress: Optional[Callable[[int, int, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[SourceBook]:
         """Search all enabled sources concurrently and rank results."""
         searchable = [r for r in self.rules if r.get("search")]
@@ -489,9 +623,17 @@ class SourceManager:
         all_hits: List[SourceBook] = []
         total = len(searchable)
         done = 0
-        with ThreadPoolExecutor(max_workers=min(max_workers, total)) as pool:
-            futures = {pool.submit(self.search_source, r, keyword): r for r in searchable}
+        pool = ThreadPoolExecutor(max_workers=min(max_workers, total))
+        cancelled = False
+        try:
+            futures = {
+                pool.submit(self.search_source, r, keyword, cancel_event): r
+                for r in searchable
+            }
             for fut in as_completed(futures):
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
                 rule = futures[fut]
                 done += 1
                 try:
@@ -499,8 +641,17 @@ class SourceManager:
                     all_hits.extend(hits)
                 except Exception:
                     pass
-                if on_progress:
+                if on_progress and not (cancel_event is not None and cancel_event.is_set()):
                     on_progress(done, total, str(rule.get("name", "")))
+        finally:
+            if cancelled or (cancel_event is not None and cancel_event.is_set()):
+                self._kill_procs(cancel_event)
+                pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                pool.shutdown(wait=True)
+
+        if cancelled or (cancel_event is not None and cancel_event.is_set()):
+            return []
 
         rank_title = target_title or keyword.strip()
         for item in all_hits:
@@ -575,8 +726,16 @@ class SourceManager:
                 entries.append((title, urllib.parse.urljoin(base_url, href)))
         return entries
 
-    def fetch_toc(self, rule: Dict[str, Any], book_url: str) -> List[Chapter]:
+    def fetch_toc(
+        self,
+        rule: Dict[str, Any],
+        book_url: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> List[Chapter]:
         """Fetch full table of contents for a book from a source rule."""
+        cancel_event = self._current_cancel_event(cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            return []
         toc_cfg = rule.get("toc", {})
         item_sel = str(toc_cfg.get("item", "") or "")
         next_sel = str(toc_cfg.get("nextPage", "") or "")
@@ -591,11 +750,20 @@ class SourceManager:
             data_tpl = str(toc_cfg.get("data", "") or "{bid: %s}")
             form = _parse_post_data(data_tpl, book_id)
             html, final_url = self._http_post(
-                toc_url, form, referer=base_referer, cookies=cookies, use_curl=use_curl
+                toc_url,
+                form,
+                referer=base_referer,
+                cookies=cookies,
+                use_curl=use_curl,
+                cancel_event=cancel_event,
             )
         else:
             html, final_url = self._http_get(
-                toc_url, referer=base_referer, cookies=cookies, use_curl=use_curl
+                toc_url,
+                referer=base_referer,
+                cookies=cookies,
+                use_curl=use_curl,
+                cancel_event=cancel_event,
             )
         effective_base = base_uri if base_uri != toc_url else (final_url or toc_url)
 
@@ -647,15 +815,21 @@ class SourceManager:
         if len(page_urls) > 1:
             # All pagination URLs extracted upfront (e.g. select > option)
             for idx_p, purl in enumerate(page_urls[:100]):
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
                 if purl in visited:
                     continue
                 visited.add(purl)
-                phtml = html if idx_p == 0 else self._http_get(purl, referer=toc_url, cookies=cookies, use_curl=use_curl)[0]
+                phtml = html if idx_p == 0 else self._http_get(
+                    purl, referer=toc_url, cookies=cookies, use_curl=use_curl, cancel_event=cancel_event
+                )[0]
                 _extract_page(phtml, purl)
         else:
             cur_url: Optional[str] = toc_url
             cur_html = html
             for _ in range(100):
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
                 if not cur_url or cur_url in visited:
                     break
                 visited.add(cur_url)
@@ -663,7 +837,9 @@ class SourceManager:
                 if not nxt_url or nxt_url in visited:
                     break
                 cur_url = nxt_url
-                cur_html, _ = self._http_get(cur_url, referer=toc_url, cookies=cookies, use_curl=use_curl)
+                cur_html, _ = self._http_get(
+                    cur_url, referer=toc_url, cookies=cookies, use_curl=use_curl, cancel_event=cancel_event
+                )
 
         if toc_cfg.get("isDesc"):
             raw_entries.reverse()
@@ -724,8 +900,14 @@ class SourceManager:
         paragraphs = [line.strip() for line in raw_text.split("\n") if line.strip()]
         return "\n".join(paragraphs)
 
-    def fetch_chapter_content(self, rule: Dict[str, Any], chapter_url: str) -> Tuple[str, str]:
+    def fetch_chapter_content(
+        self,
+        rule: Dict[str, Any],
+        chapter_url: str,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[str, str]:
         """Fetch and clean a single chapter (handling multi-page chapters)."""
+        cancel_event = self._current_cancel_event(cancel_event)
         ch_cfg = rule.get("chapter", {})
         title_sel = str(ch_cfg.get("title", "") or "")
         content_sel = str(ch_cfg.get("content", "") or "")
@@ -742,11 +924,18 @@ class SourceManager:
         parts: List[str] = []
 
         for _ in range(12):
+            if cancel_event is not None and cancel_event.is_set():
+                return chapter_title, ""
             if not cur_url or cur_url in visited:
                 break
             visited.add(cur_url)
             html, final_url = self._http_get(
-                cur_url, referer=referer, cookies=cookies, timeout=timeout, use_curl=use_curl
+                cur_url,
+                referer=referer,
+                cookies=cookies,
+                timeout=timeout,
+                use_curl=use_curl,
+                cancel_event=cancel_event,
             )
             soup = BeautifulSoup(html, "html.parser")
 
@@ -787,32 +976,48 @@ class SourceManager:
         progress_cb: Optional[Callable[[int, int, str, int], None]] = None,
         max_workers: int = 6,
         cancel_event: Optional[threading.Event] = None,
+        persist_lock: Optional[threading.Lock] = None,
     ) -> List[Chapter]:
         """Download full book from a source, split by chapters, and persist locally."""
         rule = self.get_rule_by_name(source_book.source_name)
         if not rule:
             raise RuntimeError(f"未找到书源规则: {source_book.source_name}")
 
-        chapters = self.fetch_toc(rule, source_book.book_url)
+        prev_cancel = getattr(self._thread_cancel, "event", None)
+        self._thread_cancel.event = cancel_event
+        try:
+            chapters = self.fetch_toc(rule, source_book.book_url)
+        finally:
+            self._thread_cancel.event = prev_cancel
+        if cancel_event and cancel_event.is_set():
+            return []
         if not chapters:
             raise RuntimeError(f"书源 [{source_book.source_name}] 未解析到章节目录")
 
-        if cancel_event and cancel_event.is_set():
+        def _persist_initial() -> bool:
+            if cancel_event and cancel_event.is_set():
+                return False
+            # 换源或重新下载时清空旧章节缓存，避免残留混杂
+            storage.clear_book_cache(book.book_id)
+
+            book.chapter_total = len(chapters)
+            book.source_name = source_book.source_name
+            book.source_url = source_book.book_url
+            if not book.author and source_book.author:
+                book.author = source_book.author
+            if not book.abstract and source_book.intro:
+                book.abstract = source_book.intro
+
+            storage.save_chapters_meta(book.book_id, chapters)
+            storage.add_to_shelf(book)
+            return True
+
+        if persist_lock is not None:
+            with persist_lock:
+                if not _persist_initial():
+                    return []
+        elif not _persist_initial():
             return []
-
-        # 换源或重新下载时清空旧章节缓存，避免残留混杂
-        storage.clear_book_cache(book.book_id)
-
-        book.chapter_total = len(chapters)
-        book.source_name = source_book.source_name
-        book.source_url = source_book.book_url
-        if not book.author and source_book.author:
-            book.author = source_book.author
-        if not book.abstract and source_book.intro:
-            book.abstract = source_book.intro
-
-        storage.save_chapters_meta(book.book_id, chapters)
-        storage.add_to_shelf(book)
 
         total = len(chapters)
         done = 0
@@ -823,30 +1028,83 @@ class SourceManager:
         def _download_one(ch: Chapter) -> Tuple[Chapter, str, str]:
             if cancel_event and cancel_event.is_set():
                 return ch, ch.title, ""
-            title, content = self.fetch_chapter_content(rule, ch.source_url)
+            prev_ev = getattr(self._thread_cancel, "event", None)
+            self._thread_cancel.event = cancel_event
+            try:
+                title, content = self.fetch_chapter_content(rule, ch.source_url)
+            finally:
+                self._thread_cancel.event = prev_ev
             return ch, (title or ch.title), content
 
-        with ThreadPoolExecutor(max_workers=min(max_workers, max(1, total))) as pool:
+        pool = ThreadPoolExecutor(max_workers=min(max_workers, max(1, total)))
+        cancelled = False
+        try:
             futures = {pool.submit(_download_one, ch): ch for ch in chapters}
             for fut in as_completed(futures):
                 if cancel_event and cancel_event.is_set():
-                    for pending in futures:
-                        pending.cancel()
+                    cancelled = True
                     break
                 ch = futures[fut]
                 done += 1
                 try:
                     _, ch_title, content = fut.result()
+                    if cancel_event and cancel_event.is_set():
+                        cancelled = True
+                        break
                     if content.strip():
-                        storage.save_chapter_cache(book.book_id, ch.item_id, ch_title, content)
+                        if persist_lock is not None:
+                            with persist_lock:
+                                if cancel_event and cancel_event.is_set():
+                                    cancelled = True
+                                    break
+                                storage.save_chapter_cache(book.book_id, ch.item_id, ch_title, content)
+                        else:
+                            storage.save_chapter_cache(book.book_id, ch.item_id, ch_title, content)
                     else:
                         failed += 1
                 except Exception:
+                    if cancel_event and cancel_event.is_set():
+                        cancelled = True
+                        break
                     failed += 1
                 if progress_cb and (done % 5 == 0 or done == total):
                     progress_cb(done, total, ch.title, failed)
+        finally:
+            if cancelled or (cancel_event and cancel_event.is_set()):
+                self._kill_procs(cancel_event)
+                pool.shutdown(wait=False, cancel_futures=True)
+            else:
+                pool.shutdown(wait=True)
 
         return chapters
+
+    def cancel_search(self, cancel_event: Optional[threading.Event]) -> None:
+        """Abort an in-progress search and terminate any running curl subprocesses."""
+        if cancel_event is None:
+            return
+        cancel_event.set()
+        self._kill_procs(cancel_event)
+
+    def has_active_downloads(self) -> bool:
+        """Thread-safe check for any active download task."""
+        with self._downloads_lock:
+            tasks = list(self._downloads.values())
+        return any(task.is_active for task in tasks)
+
+    def cancel_download(self, book_id: str) -> Optional[DownloadTask]:
+        """Abort a single active download task and terminate its subprocesses."""
+        with self._downloads_lock:
+            task = self._downloads.get(book_id)
+        if task:
+            with task._lock:
+                if task.status in ("fetching_toc", "downloading"):
+                    task.cancel_event.set()
+                    task.status = "cancelled"
+            self._kill_procs(task.cancel_event)
+            with task._persist_lock:
+                pass
+            task.done_event.set()
+        return task
 
     def get_download_task(self, book_id: str) -> Optional[DownloadTask]:
         with self._downloads_lock:
@@ -869,11 +1127,14 @@ class SourceManager:
 
         def _worker() -> None:
             def _on_progress(done: int, total: int, ch_title: str, failed: int) -> None:
-                task.status = "downloading"
-                task.done = done
-                task.total = total
-                task.current_chapter = ch_title
-                task.failed = failed
+                with task._lock:
+                    if task.cancel_event.is_set():
+                        return
+                    task.status = "downloading"
+                    task.done = done
+                    task.total = total
+                    task.current_chapter = ch_title
+                    task.failed = failed
 
             try:
                 chapters = self.download_book(
@@ -883,15 +1144,21 @@ class SourceManager:
                     progress_cb=_on_progress,
                     max_workers=max_workers,
                     cancel_event=task.cancel_event,
+                    persist_lock=task._persist_lock,
                 )
-                if task.cancel_event.is_set():
-                    task.status = "cancelled"
-                else:
-                    task.chapters = chapters
-                    task.status = "done"
+                with task._lock:
+                    if task.cancel_event.is_set():
+                        task.status = "cancelled"
+                    else:
+                        task.chapters = chapters
+                        task.status = "done"
             except Exception as exc:
-                task.error = str(exc)
-                task.status = "error"
+                with task._lock:
+                    if task.cancel_event.is_set():
+                        task.status = "cancelled"
+                    else:
+                        task.error = str(exc)
+                        task.status = "error"
             finally:
                 task.done_event.set()
 
@@ -904,5 +1171,11 @@ class SourceManager:
         with self._downloads_lock:
             tasks = list(self._downloads.values())
         for task in tasks:
-            if task.is_active:
-                task.cancel_event.set()
+            with task._lock:
+                if task.status in ("fetching_toc", "downloading"):
+                    task.cancel_event.set()
+                    task.status = "cancelled"
+            self._kill_procs(task.cancel_event)
+            with task._persist_lock:
+                pass
+            task.done_event.set()
