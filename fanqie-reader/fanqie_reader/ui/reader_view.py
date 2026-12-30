@@ -250,6 +250,27 @@ class ReaderView:
             self.highlight_until = time.monotonic() + 1.2
             self._mark_progress_dirty()
 
+    def _get_download_status(self) -> Optional[Tuple[str, int, int, int]]:
+        """返回当前书籍活跃下载任务的 (status, done, total, failed)；完成或无任务时返回 None。"""
+        if not self.source_manager:
+            return None
+        getter = getattr(self.source_manager, "get_download_task", None)
+        if not callable(getter):
+            return None
+        task = getter(self.book.book_id)
+        if task is None:
+            return None
+        status = getattr(task, "status", None)
+        if status not in ("fetching_toc", "downloading"):
+            return None
+        lock = getattr(task, "_lock", None)
+        if lock is not None:
+            with lock:
+                if task.status not in ("fetching_toc", "downloading") or task.cancel_event.is_set():
+                    return None
+                return (task.status, task.done, task.total, task.failed)
+        return (status, int(getattr(task, "done", 0)), int(getattr(task, "total", 0)), int(getattr(task, "failed", 0)))
+
     @staticmethod
     def _compose_bar(left: str, right: str, width: int) -> str:
         left = sanitize_terminal_text(left)
@@ -277,6 +298,7 @@ class ReaderView:
             self.highlight_line = None
 
         in_shelf = self.storage.is_in_shelf(self.book.book_id)
+        dl_status = self._get_download_status()
         clock_str = time.strftime('%H:%M')
         winch_epoch = getattr(self.term, "winch_epoch", 0)
         if winch_epoch != self._last_winch_epoch:
@@ -293,6 +315,7 @@ class ReaderView:
             self.zen_mode,
             self.layout_engine.indent_paragraphs,
             in_shelf,
+            dl_status,
             active_toast,
             self.highlight_line,
             clock_str,
@@ -351,11 +374,27 @@ class ReaderView:
                 percent = int(end / max(1, total_lines) * 100)
                 chapter = f"{self.chapter_index + 1}/{len(self.chapters)}"
                 left = f" 章节:{chapter} 行:{end}/{total_lines} {percent}%"
+                if dl_status is not None:
+                    d_state, d_done, d_total, _d_failed = dl_status
+                    if d_state == "fetching_toc":
+                        dl_hint = "下载:目录中"
+                    elif d_total > 0:
+                        dl_hint = f"下载:{d_done}/{d_total}"
+                    else:
+                        dl_hint = "下载中"
+                    left = f"{left} · {dl_hint}"
                 right = "[t]目录 [w]宽 [i]缩进 [z]沉浸 [?]帮助 [Esc]返回 "
                 if str_visual_width(left + right) + 1 > safe_width:
                     right = "[t]目录 [z]沉浸 [?]帮助 "
+                if str_visual_width(left + right) + 1 > safe_width:
+                    right = "[?]帮助 "
                 if safe_width < 48:
-                    left, right = f" {chapter} {percent}%", "[?]帮助 "
+                    if dl_status is not None:
+                        d_state, d_done, d_total, _d_failed = dl_status
+                        dl_short = "目录中" if d_state == "fetching_toc" else (f"{d_done}/{d_total}" if d_total > 0 else "下载中")
+                        left, right = f" {chapter} {percent}% ↓{dl_short}", "[?]帮助 "
+                    else:
+                        left, right = f" {chapter} {percent}%", "[?]帮助 "
                 bottom_bar = self._compose_bar(left, right, safe_width)
                 bottom_style = BG_SOFT + FG_GRAY
             frame.append((bottom_bar, bottom_style))
@@ -424,6 +463,8 @@ class ReaderView:
 
     def _idle_timeout(self) -> float:
         timeout = 2.0
+        if self._get_download_status() is not None:
+            timeout = min(timeout, 0.25)
         if self.toast_message and time.time() < self.toast_time:
             timeout = min(timeout, max(0.05, self.toast_time - time.time()))
         if self.highlight_line is not None:

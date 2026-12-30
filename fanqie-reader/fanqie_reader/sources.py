@@ -173,6 +173,7 @@ class DownloadTask:
     """Tracks a background or foreground book download task."""
     book_id: str
     source_name: str
+    source_url: str = ""
     status: str = "fetching_toc"  # fetching_toc | downloading | done | error | cancelled
     done: int = 0
     total: int = 0
@@ -181,6 +182,7 @@ class DownloadTask:
     error: str = ""
     chapters: List[Chapter] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    first_chapter_event: threading.Event = field(default_factory=threading.Event)
     done_event: threading.Event = field(default_factory=threading.Event)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     _persist_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
@@ -613,13 +615,15 @@ class SourceManager:
         target_author: str = "",
         max_workers: int = 12,
         on_progress: Optional[Callable[[int, int, str], None]] = None,
+        on_results: Optional[Callable[[List[SourceBook], int, int, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> List[SourceBook]:
-        """Search all enabled sources concurrently and rank results."""
+        """Search all enabled sources concurrently, emitting hits as each site finishes."""
         searchable = [r for r in self.rules if r.get("search")]
         if not searchable or not keyword.strip():
             return []
 
+        rank_title = target_title or keyword.strip()
         all_hits: List[SourceBook] = []
         total = len(searchable)
         done = 0
@@ -635,14 +639,21 @@ class SourceManager:
                     cancelled = True
                     break
                 rule = futures[fut]
+                src_name = str(rule.get("name", ""))
                 done += 1
+                hits: List[SourceBook] = []
                 try:
                     hits = fut.result()
+                    for item in hits:
+                        item.match_score = score_match(item, rank_title, target_author)
                     all_hits.extend(hits)
                 except Exception:
                     pass
-                if on_progress and not (cancel_event is not None and cancel_event.is_set()):
-                    on_progress(done, total, str(rule.get("name", "")))
+                is_cancelled = cancel_event is not None and cancel_event.is_set()
+                if hits and on_results and not is_cancelled:
+                    on_results(list(hits), done, total, src_name)
+                if on_progress and not is_cancelled:
+                    on_progress(done, total, src_name)
         finally:
             if cancelled or (cancel_event is not None and cancel_event.is_set()):
                 self._kill_procs(cancel_event)
@@ -652,10 +663,6 @@ class SourceManager:
 
         if cancelled or (cancel_event is not None and cancel_event.is_set()):
             return []
-
-        rank_title = target_title or keyword.strip()
-        for item in all_hits:
-            item.match_score = score_match(item, rank_title, target_author)
 
         all_hits.sort(key=lambda x: x.match_score, reverse=True)
         return all_hits
@@ -977,6 +984,9 @@ class SourceManager:
         max_workers: int = 6,
         cancel_event: Optional[threading.Event] = None,
         persist_lock: Optional[threading.Lock] = None,
+        priority_index: int = 0,
+        on_toc_ready: Optional[Callable[[List[Chapter]], None]] = None,
+        on_first_chapter_ready: Optional[Callable[[List[Chapter]], None]] = None,
     ) -> List[Chapter]:
         """Download full book from a source, split by chapters, and persist locally."""
         rule = self.get_rule_by_name(source_book.source_name)
@@ -1019,11 +1029,20 @@ class SourceManager:
         elif not _persist_initial():
             return []
 
+        if on_toc_ready and not (cancel_event and cancel_event.is_set()):
+            on_toc_ready(chapters)
+
         total = len(chapters)
         done = 0
         failed = 0
+        saved_any = False
+        target_finished = False
+        first_ready_fired = False
+        start_idx = max(0, min(priority_index, total - 1)) if total > 0 else 0
+        ordered_chapters = chapters[start_idx:] + chapters[:start_idx] if start_idx > 0 else chapters
+        target_chapter = ordered_chapters[0] if ordered_chapters else None
         if progress_cb:
-            progress_cb(0, total, chapters[0].title, 0)
+            progress_cb(0, total, ordered_chapters[0].title, 0)
 
         def _download_one(ch: Chapter) -> Tuple[Chapter, str, str]:
             if cancel_event and cancel_event.is_set():
@@ -1039,13 +1058,14 @@ class SourceManager:
         pool = ThreadPoolExecutor(max_workers=min(max_workers, max(1, total)))
         cancelled = False
         try:
-            futures = {pool.submit(_download_one, ch): ch for ch in chapters}
+            futures = {pool.submit(_download_one, ch): ch for ch in ordered_chapters}
             for fut in as_completed(futures):
                 if cancel_event and cancel_event.is_set():
                     cancelled = True
                     break
                 ch = futures[fut]
                 done += 1
+                saved_ok = False
                 try:
                     _, ch_title, content = fut.result()
                     if cancel_event and cancel_event.is_set():
@@ -1058,8 +1078,10 @@ class SourceManager:
                                     cancelled = True
                                     break
                                 storage.save_chapter_cache(book.book_id, ch.item_id, ch_title, content)
+                                saved_ok = True
                         else:
                             storage.save_chapter_cache(book.book_id, ch.item_id, ch_title, content)
+                            saved_ok = True
                     else:
                         failed += 1
                 except Exception:
@@ -1067,14 +1089,30 @@ class SourceManager:
                         cancelled = True
                         break
                     failed += 1
-                if progress_cb and (done % 5 == 0 or done == total):
+                if saved_ok:
+                    saved_any = True
+                if ch is target_chapter:
+                    target_finished = True
+                if progress_cb and not (cancel_event and cancel_event.is_set()):
                     progress_cb(done, total, ch.title, failed)
+                # 优先等待目标章节落盘后再进入阅读；若目标章节失败，则回退为任意首个成功章节
+                should_signal_ready = (
+                    (ch is target_chapter and saved_ok)
+                    or (target_finished and saved_any)
+                )
+                if should_signal_ready and not first_ready_fired and not (cancel_event and cancel_event.is_set()):
+                    first_ready_fired = True
+                    if on_first_chapter_ready:
+                        on_first_chapter_ready(chapters)
         finally:
             if cancelled or (cancel_event and cancel_event.is_set()):
                 self._kill_procs(cancel_event)
                 pool.shutdown(wait=False, cancel_futures=True)
             else:
                 pool.shutdown(wait=True)
+
+        if not cancelled and not (cancel_event and cancel_event.is_set()) and total > 0 and failed == total:
+            raise RuntimeError(f"书源 [{source_book.source_name}] 全部章节下载失败，请换源重试")
 
         return chapters
 
@@ -1116,16 +1154,55 @@ class SourceManager:
         storage: StorageManager,
         book: Book,
         max_workers: int = 6,
+        priority_index: int = 0,
     ) -> DownloadTask:
         """Start (or return active) background download task for a book."""
+        stale_task: Optional[DownloadTask] = None
         with self._downloads_lock:
             existing = self._downloads.get(book.book_id)
-            if existing and existing.is_active:
-                return existing
-            task = DownloadTask(book_id=book.book_id, source_name=source_book.source_name)
+            if existing is not None:
+                with existing._lock:
+                    existing_active = existing.is_active
+                    same_source = (
+                        existing.source_name == source_book.source_name
+                        and existing.source_url == source_book.book_url
+                    )
+                    if existing_active and same_source:
+                        return existing
+                    if existing_active:
+                        existing.cancel_event.set()
+                        existing.status = "cancelled"
+                        stale_task = existing
+            task = DownloadTask(
+                book_id=book.book_id,
+                source_name=source_book.source_name,
+                source_url=source_book.book_url,
+            )
             self._downloads[book.book_id] = task
 
+        if stale_task is not None:
+            self._kill_procs(stale_task.cancel_event)
+            with stale_task._persist_lock:
+                pass
+            stale_task.done_event.set()
+
         def _worker() -> None:
+            def _on_toc_ready(chapters: List[Chapter]) -> None:
+                with task._lock:
+                    if task.cancel_event.is_set():
+                        return
+                    task.chapters = chapters
+                    task.total = len(chapters)
+                    task.status = "downloading"
+
+            def _on_first_chapter_ready(chapters: List[Chapter]) -> None:
+                with task._lock:
+                    if task.cancel_event.is_set():
+                        return
+                    if not task.chapters:
+                        task.chapters = chapters
+                    task.first_chapter_event.set()
+
             def _on_progress(done: int, total: int, ch_title: str, failed: int) -> None:
                 with task._lock:
                     if task.cancel_event.is_set():
@@ -1145,6 +1222,9 @@ class SourceManager:
                     max_workers=max_workers,
                     cancel_event=task.cancel_event,
                     persist_lock=task._persist_lock,
+                    priority_index=priority_index,
+                    on_toc_ready=_on_toc_ready,
+                    on_first_chapter_ready=_on_first_chapter_ready,
                 )
                 with task._lock:
                     if task.cancel_event.is_set():

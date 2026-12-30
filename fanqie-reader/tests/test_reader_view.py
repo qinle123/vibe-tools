@@ -296,6 +296,64 @@ class TestReaderView(unittest.TestCase):
             reader.render()
             self.assertGreaterEqual(len(reader._rendered_lines_cache), cached_count_before)
 
+    def test_status_bar_shows_realtime_download_progress_and_hides_when_done(self):
+        from fanqie_reader.sources import DownloadTask
+
+        with tempfile.TemporaryDirectory() as directory:
+            storage = StorageManager(directory)
+            book = Book("101", "连载测试书")
+            storage.add_to_shelf(book)
+            task = DownloadTask(
+                book_id="101",
+                source_name="香书小说",
+                status="downloading",
+                done=3,
+                total=20,
+            )
+            mock_source = MagicMock()
+            mock_source.get_download_task.return_value = task
+
+            terminal = MockTerminal(size=(80, 12))
+            reader = ReaderView(
+                terminal, storage, book,
+                [Chapter("c1", "第一章")],
+                source_manager=mock_source,
+            )
+            reader.formatted_lines = ["第一行正文"]
+            reader.render()
+            self.assertIn("下载:3/20", terminal.output[-1])
+            self.assertLessEqual(reader._idle_timeout(), 0.25)
+
+            task.done = 12
+            reader.render()
+            self.assertIn("下载:12/20", terminal.output[-1])
+
+            task.status = "done"
+            task.done = 20
+            reader.render()
+            self.assertNotIn("下载:", terminal.output[-1])
+            self.assertEqual(reader._idle_timeout(), 2.0)
+
+    def test_status_bar_shows_fetching_toc_hint_on_narrow_terminal(self):
+        from fanqie_reader.sources import DownloadTask
+
+        with tempfile.TemporaryDirectory() as directory:
+            storage = StorageManager(directory)
+            book = Book("101", "窄屏测试")
+            task = DownloadTask(book_id="101", source_name="香书小说", status="fetching_toc")
+            mock_source = MagicMock()
+            mock_source.get_download_task.return_value = task
+
+            terminal = MockTerminal(size=(40, 10))
+            reader = ReaderView(
+                terminal, storage, book,
+                [Chapter("c1", "第一章")],
+                source_manager=mock_source,
+            )
+            reader.formatted_lines = ["正文"]
+            reader.render()
+            self.assertIn("↓目录中", terminal.output[-1])
+
 
 if __name__ == "__main__":
     unittest.main()

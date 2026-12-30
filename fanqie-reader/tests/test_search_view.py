@@ -230,6 +230,104 @@ class TestSearchView(unittest.TestCase):
         tv.render()
         assert_frame_clean(tv.term.output[-1], "TOCView")
 
+    def test_search_view_streams_results_and_opens_on_first_chapter_without_cancelling(self):
+        import threading
+        from fanqie_reader.sources import DownloadTask
+
+        hit1 = SourceBook("快源", "", "https://fast/1", "诡秘", "乌贼")
+        hit2 = SourceBook("慢源", "", "https://slow/2", "诡秘之主", "乌贼")
+        first_emitted = threading.Event()
+        release_slow = threading.Event()
+        cancelled_search = threading.Event()
+
+        def streaming_search(_q, on_progress=None, on_results=None, cancel_event=None):
+            if on_results:
+                on_results([hit1], 1, 2, "快源")
+            if on_progress:
+                on_progress(1, 2, "快源")
+            first_emitted.set()
+            while not release_slow.wait(0.01):
+                if cancel_event and cancel_event.is_set():
+                    cancelled_search.set()
+                    return []
+            if on_results:
+                on_results([hit2], 2, 2, "慢源")
+            return [hit1, hit2]
+
+        self.mock_source.search_all.side_effect = streaming_search
+        self.mock_source.cancel_search.side_effect = lambda ev: ev.set()
+
+        def fake_start(_sb, storage, book):
+            ch = Chapter("ch_00000", "第一章", index=0)
+            storage.save_chapters_meta(book.book_id, [ch])
+            storage.save_chapter_cache(book.book_id, ch.item_id, ch.title, "首章正文")
+            storage.add_to_shelf(book)
+            task = DownloadTask(
+                book_id=book.book_id,
+                source_name="快源",
+                status="downloading",
+                done=1,
+                total=50,
+                chapters=[ch],
+            )
+            task.first_chapter_event.set()
+            return task
+
+        self.mock_source.start_download.side_effect = fake_start
+
+        class StreamingTerm(MockTerminal):
+            def read_key(self, timeout=None, *, text_input=False):
+                if not self.keys:
+                    return None
+                if self.keys[0] == KEY_DOWN and not first_emitted.is_set():
+                    first_emitted.wait(timeout=1.0)
+                return self.keys.pop(0)
+
+        view = SearchView(StreamingTerm(["诡", KEY_ENTER, KEY_DOWN, KEY_ENTER]), self.mock_source, self.storage)
+        chosen = view.run()
+        self.assertTrue(cancelled_search.wait(timeout=1.0))
+        release_slow.set()
+
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.source_name, "快源")
+        self.mock_source.cancel_download.assert_not_called()
+
+    def test_download_view_returns_on_first_chapter_ready_and_passes_priority_index(self):
+        from fanqie_reader.sources import DownloadTask
+        from fanqie_reader.ui.download_view import DownloadView
+
+        book = Book("101", "剑来", "烽火戏诸侯")
+        ch0 = Chapter("ch_00000", "第一章", index=0)
+        ch5 = Chapter("ch_00005", "第六章", index=5)
+        task = DownloadTask(
+            book_id="101",
+            source_name="香书小说",
+            status="downloading",
+            done=1,
+            total=100,
+            chapters=[ch0, ch5],
+        )
+        task.first_chapter_event.set()
+        self.mock_source.start_download.return_value = task
+
+        dv = DownloadView(
+            MockTerminal([KEY_ENTER]),
+            self.mock_source,
+            self.storage,
+            book,
+            is_switch_source=True,
+            priority_index=5,
+        )
+        res = dv.run()
+
+        self.assertIsNotNone(res)
+        ret_book, ret_chapters = res
+        self.assertEqual(ret_book.book_id, "101")
+        self.assertEqual(len(ret_chapters), 2)
+        self.mock_source.start_download.assert_called_once()
+        self.assertEqual(self.mock_source.start_download.call_args.kwargs.get("priority_index"), 5)
+        self.mock_source.cancel_download.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

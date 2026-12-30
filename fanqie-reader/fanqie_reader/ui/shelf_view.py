@@ -333,7 +333,12 @@ class ShelfView:
             self.show_toast(f"同步失败: {e}", duration=4.0)
             self.render()
 
-    def _switch_book_source(self, book: Book, is_switch_source: bool = True) -> Optional[Tuple[Book, List[Chapter]]]:
+    def _switch_book_source(
+        self,
+        book: Book,
+        is_switch_source: bool = True,
+        priority_index: int = 0,
+    ) -> Optional[Tuple[Book, List[Chapter]]]:
         """引导用户搜索并下载/换源书籍"""
         dl_view = DownloadView(
             self.term,
@@ -341,13 +346,14 @@ class ShelfView:
             self.storage,
             book=book,
             is_switch_source=is_switch_source,
+            priority_index=priority_index,
         )
         res = dl_view.run()
         self.reload_shelf()
         return res
 
     def _open_book_reader(self, item: ShelfItem) -> None:
-        """加载本地书籍并打开阅读器；若本地尚未下载则先引导搜索下载"""
+        """加载本地书籍并打开阅读器；若本地尚未下载则先引导搜索下载（首章落盘即进阅读）"""
         text_book_id = TEXT_EDITION_OVERRIDES.get(item.book.book_id)
         if text_book_id:
             text_item = self.storage.get_shelf_item(text_book_id)
@@ -356,7 +362,11 @@ class ShelfView:
 
         # 本地尚未下载时引导搜索下载
         if not self.storage.is_book_downloaded(item.book.book_id):
-            downloaded = self._switch_book_source(item.book, is_switch_source=False)
+            downloaded = self._switch_book_source(
+                item.book,
+                is_switch_source=False,
+                priority_index=item.last_chapter_index,
+            )
             if not downloaded:
                 self.show_toast("已取消下载")
                 return
@@ -364,6 +374,12 @@ class ShelfView:
             item = self.storage.get_shelf_item(item.book.book_id) or item
         else:
             chapters = self.storage.get_chapters_meta(item.book.book_id) or []
+
+        reader_holder: List[ReaderView] = []
+
+        def _handle_switch_source(b: Book) -> Optional[Tuple[Book, List[Chapter]]]:
+            cur_idx = reader_holder[0].chapter_index if reader_holder else item.last_chapter_index
+            return self._switch_book_source(b, is_switch_source=True, priority_index=cur_idx)
 
         reader = ReaderView(
             term=self.term,
@@ -373,8 +389,9 @@ class ShelfView:
             initial_chapter_index=item.last_chapter_index,
             initial_line_offset=item.line_offset,
             source_manager=self.source_manager,
-            on_switch_source=lambda b: self._switch_book_source(b, is_switch_source=True),
+            on_switch_source=_handle_switch_source,
         )
+        reader_holder.append(reader)
         reader.run()
         self.cursor_pos = 0
         self.top_offset = 0
