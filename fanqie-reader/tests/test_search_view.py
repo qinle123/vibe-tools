@@ -368,6 +368,48 @@ class TestSearchView(unittest.TestCase):
         self.assertEqual(self.mock_source.start_download.call_args.args[0].book_url, "http://new.example/2/")
         self.assertEqual(self.mock_source.start_download.call_args.kwargs.get("priority_index"), 3)
 
+    def test_download_view_allows_up_down_selection_from_editing_query(self):
+        from fanqie_reader.ui.download_view import DownloadView
+
+        book = Book("101", "剑来", "烽火戏诸侯")
+        snapshots = []
+
+        class RecordingTerm(MockTerminal):
+            def read_key(self, timeout=None, *, text_input=False):
+                snapshots.append((dv.editing_query, dv.cursor_pos))
+                return super().read_key(timeout, text_input=text_input)
+
+        # 初次搜索完 -> "/" 进编辑 -> KEY_DOWN 直接切列表并下移到 1 -> "/" 再进编辑 -> KEY_UP 直接切列表并上移到 0 -> Esc 退出
+        dv = DownloadView(
+            RecordingTerm(["/", KEY_DOWN, "/", KEY_UP, KEY_ESC]),
+            self.mock_source,
+            self.storage,
+            book,
+        )
+        res = dv.run()
+        self.assertIsNone(res)
+        self.assertEqual(
+            snapshots,
+            [
+                (False, 0),  # 准备读 "/"
+                (True, 0),   # 准备读 KEY_DOWN（处于编辑态）
+                (False, 1),  # KEY_DOWN 已退出编辑态并下移到 1
+                (True, 1),   # 准备读 KEY_UP（处于编辑态）
+                (False, 0),  # KEY_UP 已退出编辑态并上移到 0
+            ],
+        )
+
+    def test_login_view_cookie_input_ignores_ctrl_jk_and_arrow_keys(self):
+        from unittest.mock import MagicMock
+        from fanqie_reader.ui.login_view import LoginView
+
+        auth = MagicMock()
+        auth.is_logged_in.return_value = True
+        lv = LoginView(MockTerminal([KEY_DOWN, KEY_UP, "a", KEY_ESC, KEY_ESC]), auth)
+        lv.mode = "cookie"
+        lv.run()
+        self.assertEqual(lv.cookie_input, "a")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -338,7 +338,7 @@ class DownloadView:
         # 4. 底部操作栏
         buffer.append(f"\033[K{FG_GRAY}{'─' * safe_width}{RESET}\n")
         if self.editing_query:
-            b_left = " [Enter]重新搜索  [Esc]取消编辑"
+            b_left = " [Enter]重新搜索  [↑/↓]选源  [Esc]取消编辑"
         else:
             b_left = " [Enter]下载分章  [↑/↓]选源  [/]改词  [r]刷新"
         b_right = " [Esc/q]返回 "
@@ -378,6 +378,20 @@ class DownloadView:
                     elif key == KEY_ENTER:
                         self.editing_query = False
                         self._search_sources()
+                    elif key == KEY_DOWN:
+                        with self._search_lock:
+                            if self.results:
+                                self.editing_query = False
+                                if self.cursor_pos < len(self.results) - 1:
+                                    self.cursor_pos += 1
+                                    self._adjust_scroll(list_height)
+                    elif key == KEY_UP:
+                        with self._search_lock:
+                            if self.results:
+                                self.editing_query = False
+                                if self.cursor_pos > 0:
+                                    self.cursor_pos -= 1
+                                    self._adjust_scroll(list_height)
                     else:
                         self.query, self.query_cursor, _ = apply_line_edit(
                             self.query, self.query_cursor, key

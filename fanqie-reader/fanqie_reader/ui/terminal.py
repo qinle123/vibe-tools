@@ -88,6 +88,15 @@ class TerminalApp:
         self.old_termios = termios.tcgetattr(sys.stdin)
         tty.setcbreak(sys.stdin.fileno())
         self._is_raw = True
+        try:
+            attrs = termios.tcgetattr(sys.stdin)
+            # 关闭输入端 ICRNL/INLCR/IGNCR，避免 Enter(\r) 被转为 \n 与 Ctrl+J(\n) 撞码
+            attrs[0] &= ~(termios.ICRNL | termios.INLCR | termios.IGNCR)
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, attrs)
+        except Exception:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self.old_termios)
+            self._is_raw = False
+            raise
 
         # 进入备用屏幕缓冲区、隐藏光标并启用括号粘贴模式
         sys.stdout.write(f"{CSI}?1049h{CSI}?25l{CSI}?2004h")
@@ -240,7 +249,8 @@ class TerminalApp:
         if char == '\x1b':
             return self._read_escape_key()
         return {
-            '\r': KEY_ENTER, '\n': KEY_ENTER,
+            '\r': KEY_ENTER,
+            '\n': KEY_DOWN, '\x0b': KEY_UP,  # Ctrl+J / Ctrl+K
             '\t': KEY_TAB, '\x7f': KEY_BACKSPACE, '\x08': KEY_BACKSPACE,
             '\x10': KEY_UP, '\x0e': KEY_DOWN,  # Ctrl+P / Ctrl+N
             '\x02': KEY_LEFT, '\x06': KEY_RIGHT,  # Ctrl+B / Ctrl+F

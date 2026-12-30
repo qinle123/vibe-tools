@@ -15,7 +15,7 @@ from .ui.reader_view import ReaderView
 from .ui.login_view import LoginView
 from .ui.download_view import DownloadView
 
-__version__ = "0.1.4"
+__version__ = "0.1.5"
 
 def headless_sync(api: FanqieAPI, storage: StorageManager, auth: AuthManager) -> None:
     """非交互式命令行书架与进度云端同步（并发极速拉取）"""

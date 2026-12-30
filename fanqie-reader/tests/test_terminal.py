@@ -105,6 +105,39 @@ class TestTerminal(unittest.TestCase):
         finally:
             os.close(master)
 
+    def test_ctrl_jk_navigate_and_enter_remains_distinct_in_raw_mode(self):
+        import io
+        import termios
+        from fanqie_reader.ui.terminal import KEY_ENTER
+
+        master, slave = pty.openpty()
+        try:
+            orig_attrs = termios.tcgetattr(slave)
+            with os.fdopen(slave, "r", encoding="utf-8") as stdin:
+                stdout = io.StringIO()
+                with patch.object(sys, "stdin", stdin), patch.object(sys, "stdout", stdout), patch("signal.signal"):
+                    term = TerminalApp()
+                    term.enter_raw_mode()
+                    try:
+                        raw_attrs = termios.tcgetattr(stdin)
+                        mask = termios.ICRNL | termios.INLCR | termios.IGNCR
+                        self.assertEqual(raw_attrs[0] & mask, 0)
+                        self.assertEqual(raw_attrs[1], orig_attrs[1])
+                        os.write(master, "剑来\n\x0b\r".encode("utf-8"))
+                        keys = [term.read_key(0.5, text_input=True) for _ in range(4)]
+                        self.assertEqual(keys, ["剑来", KEY_DOWN, KEY_UP, KEY_ENTER])
+                        # 导航态同样将 Ctrl+J/K 映射为 DOWN/UP，Enter 仍为 KEY_ENTER
+                        os.write(master, b"\n\x0b\r")
+                        nav_keys = [term.read_key(0.5, text_input=False) for _ in range(3)]
+                        self.assertEqual(nav_keys, [KEY_DOWN, KEY_UP, KEY_ENTER])
+                    finally:
+                        term.restore_mode()
+                    restored_attrs = termios.tcgetattr(stdin)
+                    self.assertEqual(restored_attrs[0] & mask, orig_attrs[0] & mask)
+                    self.assertEqual(restored_attrs[1], orig_attrs[1])
+        finally:
+            os.close(master)
+
 
 if __name__ == "__main__":
     unittest.main()

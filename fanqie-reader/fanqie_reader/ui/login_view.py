@@ -219,7 +219,7 @@ class LoginView:
                 elif key == KEY_BACKSPACE:
                     if self.cookie_input:
                         self.cookie_input = self.cookie_input[:-1]
-                elif len(key) >= 1 and ord(key[0]) >= 32:
+                elif key and not key.startswith("KEY_") and all(ord(ch) >= 32 for ch in key):
                     self.cookie_input += key
 
         return self.auth.is_logged_in() != logged_in_before
