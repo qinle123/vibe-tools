@@ -60,20 +60,27 @@ class SearchView:
         self.toast_msg = msg
         self.toast_time = time.time() + 2.5
 
-    def _find_or_build_book(self, sb: SourceBook) -> Book:
-        """If a book with the same title+author is already in shelf, reuse its book_id."""
+    def _find_matching_shelf_item(self, sb: SourceBook):
+        """Return existing shelf item matching title+author without mutating it."""
         for item in self.storage.load_shelf():
             if item.book.title.strip() == sb.title.strip() and (
                 not item.book.author or not sb.author or item.book.author.strip() == sb.author.strip()
             ):
-                b = item.book
-                b.source_name = sb.source_name
-                b.source_url = sb.book_url
-                if not b.author and sb.author:
-                    b.author = sb.author
-                if not b.abstract and sb.intro:
-                    b.abstract = sb.intro
-                return b
+                return item
+        return None
+
+    def _find_or_build_book(self, sb: SourceBook) -> Book:
+        """If a book with the same title+author is already in shelf, reuse its book_id."""
+        item = self._find_matching_shelf_item(sb)
+        if item is not None:
+            b = item.book
+            b.source_name = sb.source_name
+            b.source_url = sb.book_url
+            if not b.author and sb.author:
+                b.author = sb.author
+            if not b.abstract and sb.intro:
+                b.abstract = sb.intro
+            return b
 
         return Book(
             book_id=make_local_book_id(sb.title, sb.author),
@@ -202,14 +209,17 @@ class SearchView:
 
     def _download_and_open(self, sb: SourceBook) -> Optional[Book]:
         self._cancel_active_search()
-        book = self._find_or_build_book(sb)
-        if self.storage.is_book_downloaded(book.book_id) and book.source_url == sb.book_url:
-            self.storage.add_to_shelf(book)
-            return book
+        shelf_item = self._find_matching_shelf_item(sb)
+        if (
+            shelf_item is not None
+            and self.storage.is_book_downloaded(shelf_item.book.book_id)
+            and shelf_item.book.source_url == sb.book_url
+        ):
+            return shelf_item.book
 
-        shelf_item = self.storage.get_shelf_item(book.book_id)
         was_in_shelf = shelf_item is not None
         priority_idx = shelf_item.last_chapter_index if shelf_item else 0
+        book = self._find_or_build_book(sb)
         if priority_idx > 0:
             task = self.source_manager.start_download(sb, self.storage, book, priority_index=priority_idx)
         else:

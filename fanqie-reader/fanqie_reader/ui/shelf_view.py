@@ -573,13 +573,18 @@ class ShelfView:
                             if shelf_item:
                                 self._open_book_reader(shelf_item)
 
-                    # 按 c：换源 / 重新下载选中书籍
+                    # 按 c：换源 / 重新下载选中书籍（优先当前断点章节，首章落盘即进入阅读）
                     elif key == 'c':
                         if display_items and 0 <= self.cursor_pos < len(display_items):
                             item = display_items[self.cursor_pos]
-                            res = self._switch_book_source(item.book, is_switch_source=True)
+                            res = self._switch_book_source(
+                                item.book,
+                                is_switch_source=True,
+                                priority_index=item.last_chapter_index,
+                            )
                             if res:
-                                self.show_toast(f"《{item.book.title}》已更新书源: {res[0].source_name}")
+                                shelf_item = self.storage.get_shelf_item(item.book.book_id) or item
+                                self._open_book_reader(shelf_item)
                             self.reload_shelf()
 
                     # 按 b：手动关联本地书与番茄云端书（解决书名不同导致的割裂）

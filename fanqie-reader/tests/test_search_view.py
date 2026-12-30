@@ -328,6 +328,46 @@ class TestSearchView(unittest.TestCase):
         self.assertEqual(self.mock_source.start_download.call_args.kwargs.get("priority_index"), 5)
         self.mock_source.cancel_download.assert_not_called()
 
+    def test_search_view_switches_source_for_downloaded_book_with_different_url(self):
+        from fanqie_reader.sources import DownloadTask
+
+        book_id = make_local_book_id("剑来", "烽火戏诸侯")
+        existing = Book(
+            book_id=book_id,
+            title="剑来",
+            author="烽火戏诸侯",
+            source_name="旧源",
+            source_url="http://old.example/1/",
+        )
+        ch0 = Chapter("ch_00000", "第一章", index=0)
+        self.storage.add_to_shelf(existing)
+        self.storage.save_chapters_meta(book_id, [ch0])
+        self.storage.save_chapter_cache(book_id, ch0.item_id, ch0.title, "旧源正文")
+        self.storage.update_progress(book_id, 3, "ch_00003", "第四章", 5, existing)
+
+        new_sb = SourceBook("新源", "http://new.example/", "http://new.example/2/", "剑来", "烽火戏诸侯")
+        self.mock_source.search_all.return_value = [new_sb]
+
+        task = DownloadTask(
+            book_id=book_id,
+            source_name="新源",
+            source_url="http://new.example/2/",
+            status="downloading",
+            done=1,
+            total=100,
+            chapters=[ch0],
+        )
+        task.first_chapter_event.set()
+        self.mock_source.start_download.return_value = task
+
+        view = SearchView(MockTerminal(["剑", KEY_ENTER, KEY_ENTER]), self.mock_source, self.storage)
+        chosen = view.run()
+
+        self.assertIsNotNone(chosen)
+        self.mock_source.start_download.assert_called_once()
+        self.assertEqual(self.mock_source.start_download.call_args.args[0].book_url, "http://new.example/2/")
+        self.assertEqual(self.mock_source.start_download.call_args.kwargs.get("priority_index"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

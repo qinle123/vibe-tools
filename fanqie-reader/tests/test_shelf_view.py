@@ -204,5 +204,24 @@ class TestShelfView(unittest.TestCase):
 
         self.mock_api.update_cloud_progress.assert_not_called()
 
+    def test_c_key_on_shelf_prioritizes_current_chapter_and_enters_reader(self):
+        book = Book("103", "西游奸臣", author="龙秋源", chapter_total=10, source_name="旧源", source_url="http://old")
+        self.storage.add_to_shelf(book)
+        self.storage.update_progress("103", 4, "ch_00004", "第五章", 10, book)
+        new_chapters = [Chapter(f"ch_{i:05d}", f"第{i + 1}章", index=i) for i in range(10)]
+
+        shelf = ShelfView(MockTerminal(["c", "q"]), self.mock_api, self.storage, self.mock_auth)
+        with patch.object(shelf, "_switch_book_source", return_value=(book, new_chapters)) as mock_switch, patch.object(
+            shelf, "_open_book_reader"
+        ) as mock_open:
+            shelf.run()
+
+        mock_switch.assert_called_once()
+        self.assertEqual(mock_switch.call_args.kwargs.get("is_switch_source"), True)
+        self.assertEqual(mock_switch.call_args.kwargs.get("priority_index"), 4)
+        mock_open.assert_called_once()
+        self.assertEqual(mock_open.call_args.args[0].book.book_id, "103")
+
+
 if __name__ == "__main__":
     unittest.main()
